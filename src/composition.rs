@@ -209,8 +209,8 @@ mod tests {
 
         let result = compose(&acl, &a, "out", &b, "in").unwrap();
         assert!(result.multiplicity > 0);
-        assert!(result.retained_capabilities.contains(&"keep_a".to_string()));
-        assert!(result.retained_capabilities.contains(&"keep_b".to_string()));
+        assert!(result.retained_capabilities.iter().any(|i| i == "keep_a"));
+        assert!(result.retained_capabilities.iter().any(|i| i == "keep_b"));
     }
 
     #[test]

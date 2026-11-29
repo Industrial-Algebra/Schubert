@@ -367,7 +367,7 @@ mod tests {
 
         // "read" is σ₁ — fits in both Gr(2,4) and Gr(3,6)
         let translatable = mc.translatable_capabilities("gr4_2", "gr6_3").unwrap();
-        assert!(translatable.contains(&"read".to_string()));
+        assert!(translatable.iter().any(|i| i == "read"));
     }
 
     #[test]
@@ -404,12 +404,12 @@ mod tests {
     fn domains_for_partition() {
         let mc = setup();
         let domains = mc.domains_for_partition(&[1]);
-        assert!(domains.contains(&"gr4_2".to_string()));
-        assert!(domains.contains(&"gr6_3".to_string()));
+        assert!(domains.iter().any(|i| i == "gr4_2"));
+        assert!(domains.iter().any(|i| i == "gr6_3"));
 
         // σ₄ doesn't fit in Gr(2,4) — k=2, n-k=2, so max partition part is 2
         let domains = mc.domains_for_partition(&[4]);
-        assert!(!domains.contains(&"gr4_2".to_string()));
+        assert!(!domains.iter().any(|i| i == "gr4_2"));
     }
 
     #[test]

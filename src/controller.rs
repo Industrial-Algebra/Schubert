@@ -763,7 +763,7 @@ impl AccessController {
                 let cid = match CapabilityId::new(*cap_id_str) {
                     Ok(cid) => cid,
                     Err(_) => {
-                        classes = vec![];
+                        classes.clear();
                         break;
                     }
                 };
@@ -771,12 +771,12 @@ impl AccessController {
                     Some(cap) => match cap.to_schubert_class(self.grassmannian) {
                         Ok(cls) => classes.push(cls),
                         Err(_) => {
-                            classes = vec![];
+                            classes.clear();
                             break;
                         }
                     },
                     None => {
-                        classes = vec![];
+                        classes.clear();
                         break;
                     }
                 }
@@ -1717,10 +1717,8 @@ mod parallel_tests {
         let result = results[0].as_ref().unwrap();
         assert!(result.multiplicity > 0);
         // Retained: sigma2 from p1, sigma1_b from p2 (sigma1_a consumed as interface)
-        assert!(result.retained_capabilities.contains(&"sigma2".to_string()));
-        assert!(result
-            .retained_capabilities
-            .contains(&"sigma1_b".to_string()));
+        assert!(result.retained_capabilities.iter().any(|i| i == "sigma2"));
+        assert!(result.retained_capabilities.iter().any(|i| i == "sigma1_b"));
     }
 
     #[test]
@@ -1957,8 +1955,8 @@ mod parallel_tests {
         acl.grant(&p, "exp2").unwrap();
 
         let expired = acl.expired_capabilities(&p, 150).unwrap();
-        assert!(expired.contains(&"exp1".to_string()));
-        assert!(!expired.contains(&"exp2".to_string()));
+        assert!(expired.iter().any(|i| i == "exp1"));
+        assert!(!expired.iter().any(|i| i == "exp2"));
     }
 
     #[test]
