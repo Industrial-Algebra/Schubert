@@ -299,8 +299,8 @@ mod tests {
 
         let caps = hac.accessible_at_trust("alice", 0.0).unwrap();
         assert_eq!(caps.len(), 2);
-        assert!(caps.contains(&"read".to_string()));
-        assert!(caps.contains(&"write".to_string()));
+        assert!(caps.iter().any(|i| i == "read"));
+        assert!(caps.iter().any(|i| i == "write"));
     }
 
     #[test]
