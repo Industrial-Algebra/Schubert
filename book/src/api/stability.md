@@ -73,9 +73,10 @@ pub struct StabilityReport {
     /// zero (nothing is stable at exactly zero); with no positive threshold
     /// — empty, or identity-only — it is the only entry.
     pub phase_diagram: Vec<StabilityBreakpoint>,
-    /// The raw amari engine walls: one per class except the point class, at
-    /// the ratio codim(λ) / dim(λ) of the class's own dimension — a
-    /// different unit from the thresholds above.
+    /// The raw amari engine walls: one per distinct capability (by id, not
+    /// by class) of nonzero class dimension — none for the point class — at
+    /// the ratio codim(λ) / dim(λ) of the class's own dimension, a different
+    /// unit from the thresholds above.
     pub walls: Vec<Wall>,
     pub total_capabilities: usize,
 }

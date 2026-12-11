@@ -244,9 +244,11 @@ pub struct StabilityReport {
     /// single entry.
     pub phase_diagram: Vec<StabilityBreakpoint>,
     /// The raw `amari_enumerative::WallCrossingEngine` walls: one per
-    /// class except the point class (whose dimension is zero), at the
-    /// ratio `codim(λ) / dim(λ)` of the class's own dimension — not the
-    /// ambient `n` — a different unit from the diagram, which counts under
+    /// distinct capability — by id, so two capabilities indexed by the same
+    /// class get a wall each, and one granted twice gets one — for every
+    /// class of nonzero dimension (the point class has none), at the ratio
+    /// `codim(λ) / dim(λ)` of the class's own dimension — not the ambient
+    /// `n` — a different unit from the diagram, which counts under
     /// [`stability_threshold`]. The identity class's wall sits at `0.0`.
     #[cfg_attr(feature = "serde", serde(skip, default))]
     pub walls: Vec<Wall>,
@@ -319,22 +321,47 @@ pub(crate) fn build_stability_report(
     principal_id: &PrincipalId,
     namespace: &Namespace,
 ) -> Result<StabilityReport> {
-    let diagram = namespace_diagram(namespace)?;
-    Ok(StabilityReport {
-        principal: principal_id.clone(),
-        phase_diagram: diagram.phase_diagram,
-        walls: diagram.walls,
-        total_capabilities: diagram.total_capabilities,
-    })
+    Ok(namespace_diagram(namespace)?.labelled(principal_id.clone()))
 }
 
 /// Everything in a [`StabilityReport`] that depends on the held namespace
 /// alone — the report without its principal. Measuring takes no id, so the
 /// composed diagram can be taken before any label for it exists.
 struct NamespaceDiagram {
+    /// Each distinct held capability with its threshold, in grant order.
+    thresholds: Vec<(String, TrustLevel)>,
     phase_diagram: Vec<StabilityBreakpoint>,
     walls: Vec<Wall>,
-    total_capabilities: usize,
+}
+
+impl NamespaceDiagram {
+    /// Trust levels to compare this diagram on: `grid` plus every entry of
+    /// this diagram, ascending and deduplicated (see [`comparison_grid`]).
+    fn compared_on(&self, grid: Vec<f64>) -> Vec<f64> {
+        comparison_grid(grid, &self.phase_diagram)
+    }
+
+    /// The stable count this diagram puts in force at `trust`: its last
+    /// entry at or below `trust` (the opening entry is the limit just above
+    /// zero), or zero before the first entry.
+    fn count_at(&self, trust: f64) -> usize {
+        self.phase_diagram
+            .iter()
+            .rev()
+            .find(|breakpoint| breakpoint.trust_level.value() <= trust)
+            .map_or(0, |breakpoint| breakpoint.stable_capabilities.len())
+    }
+
+    /// The [`StabilityReport`] for this diagram under `principal` — the one
+    /// place a label is attached.
+    fn labelled(self, principal: PrincipalId) -> StabilityReport {
+        StabilityReport {
+            principal,
+            phase_diagram: self.phase_diagram,
+            walls: self.walls,
+            total_capabilities: self.thresholds.len(),
+        }
+    }
 }
 
 /// # Errors
@@ -350,8 +377,8 @@ fn namespace_diagram(namespace: &Namespace) -> Result<NamespaceDiagram> {
     walls.retain(|wall| seen.insert(wall.destabilized_class.to_string()));
     Ok(NamespaceDiagram {
         phase_diagram: phase_diagram_breakpoints(&thresholds),
+        thresholds,
         walls,
-        total_capabilities: thresholds.len(),
     })
 }
 
@@ -562,6 +589,12 @@ pub struct ComposedStabilityReport {
     /// the grid plus each entry of `phase_diagram_composed` (see
     /// [`AdditiveDecomposition`]).
     ///
+    /// For a well-formed diagram — finite trust levels in ascending order,
+    /// as this crate emits — agreement at those points is agreement of the
+    /// two count staircases over the whole interval, the opening entry read
+    /// as the limit just above zero. The verdict compares counts only: it
+    /// does not validate ids, labels, or the structure of the entries.
+    ///
     /// Stability is per-capability, so by inclusion–exclusion this is a
     /// theorem: the flag guards the engine against implementation drift.
     /// A `false` reading here is a defect to report, not emergence;
@@ -602,12 +635,8 @@ pub fn analyze_composed_stability(
     let report_b = analyze_stability(acl, principal_b)?;
     // Only the label needs an id, so only here can one be rejected — the
     // diagram above is already measured.
-    let phase_diagram_composed = StabilityReport {
-        principal: composed_principal_id(principal_a, principal_b)?,
-        phase_diagram: composed_diagram.phase_diagram,
-        walls: composed_diagram.walls,
-        total_capabilities: composed_diagram.total_capabilities,
-    };
+    let phase_diagram_composed =
+        composed_diagram.labelled(composed_principal_id(principal_a, principal_b)?);
 
     Ok(ComposedStabilityReport {
         principal_a: principal_a.clone(),
@@ -679,10 +708,11 @@ impl AdditiveDecomposition {
     /// `law[i]` is the predicted stable count at `self.trust_levels[i]`.
     /// The result is the deviation list of `self` under that law: empty
     /// exactly when `law` agrees with the measured `composed` at every
-    /// trust level. This is the falsifiable core of the instrument —
-    /// supplying the additive vector (`self.predicted`) returns
-    /// `self.deviating` (empty iff the measurement is additive), and any
-    /// other law has its failures named.
+    /// trust level. It is recomputed from the public `composed` on every
+    /// call, not cached. This is the falsifiable core of the instrument:
+    /// for a decomposition left as returned, supplying the additive vector
+    /// (`self.predicted`) yields `self.deviating` (empty iff the measurement
+    /// is additive), and any other law has its failures named.
     ///
     /// # Errors
     ///
@@ -747,7 +777,9 @@ impl AdditiveDecomposition {
 ///
 /// # Errors
 ///
-/// Returns the same errors as [`analyze_composed_stability`].
+/// Returns the same errors as [`analyze_composed_stability`], except
+/// [`SchubertError::InvalidPrincipalId`]: no `composed(…)` label is
+/// synthesized here.
 ///
 /// # Examples
 ///
@@ -811,61 +843,71 @@ fn decompose(
 
     let a_thresholds = namespace_thresholds(&a_retained)?;
     let b_thresholds = namespace_thresholds(&b_retained)?;
-    let composed_thresholds = namespace_thresholds(&composed_ns)?;
-    // shared = A′ ∩ B′, by capability id.
-    let shared_thresholds: Vec<(String, TrustLevel)> = a_thresholds
-        .iter()
-        .filter(|(id, _)| b_thresholds.iter().any(|(other, _)| other == id))
-        .cloned()
-        .collect();
-
-    // Compare on the grid and at every step the returned diagram takes: a
-    // step off the grid is itself a deviation, and sampling on the grid
-    // alone would step over it.
     let composed_diagram = namespace_diagram(&composed_ns)?;
-    let samples = comparison_grid(
-        composition_grid(&a_thresholds, &b_thresholds, &composed_thresholds),
-        &composed_diagram.phase_diagram,
-    );
-    let trust_levels: Vec<TrustLevel> = samples.iter().map(|t| TrustLevel::new(*t)).collect();
-    let retained_a: Vec<usize> = samples
-        .iter()
-        .map(|t| stable_count_at_entry(&a_thresholds, *t))
-        .collect();
-    let retained_b: Vec<usize> = samples
-        .iter()
-        .map(|t| stable_count_at_entry(&b_thresholds, *t))
-        .collect();
-    let shared: Vec<usize> = samples
-        .iter()
-        .map(|t| stable_count_at_entry(&shared_thresholds, *t))
-        .collect();
-    // The measured side is the returned diagram itself — not a second
-    // count model running beside it.
-    let composed: Vec<usize> = samples
-        .iter()
-        .map(|t| diagram_count_at(&composed_diagram.phase_diagram, *t))
-        .collect();
-    let decomposition = assemble_decomposition(
+    // The verdict reads the composed diagram here, once; this is the same
+    // value `analyze_composed_stability` returns.
+    let decomposition = measure(
         composition.multiplicity,
-        trust_levels,
-        retained_a,
-        retained_b,
-        shared,
-        composed,
+        &a_thresholds,
+        &b_thresholds,
+        &composed_diagram,
     )?;
     Ok((decomposition, composed_diagram))
 }
 
-/// The stable count a phase diagram puts in force at `trust`: its last
-/// entry at or below `trust` (the opening entry is the limit just above
-/// zero), or zero before the first entry.
-fn diagram_count_at(diagram: &[StabilityBreakpoint], trust: f64) -> usize {
-    diagram
+/// The verdict path: measure a composed diagram against the additive law of
+/// the two retained sides. Everything it reads arrives as an argument, so a
+/// unit test can hand it a diagram that steps off the grid — as a drifted
+/// producer would emit it.
+///
+/// # Errors
+///
+/// Returns [`SchubertError::InvalidStabilityLaw`] only if the vectors
+/// assembled here differ in length, which they cannot by construction.
+fn measure(
+    composition_multiplicity: u64,
+    retained_a: &[(String, TrustLevel)],
+    retained_b: &[(String, TrustLevel)],
+    composed: &NamespaceDiagram,
+) -> Result<AdditiveDecomposition> {
+    // shared = A′ ∩ B′, by capability id.
+    let shared: Vec<(String, TrustLevel)> = retained_a
         .iter()
-        .rev()
-        .find(|breakpoint| breakpoint.trust_level.value() <= trust)
-        .map_or(0, |breakpoint| breakpoint.stable_capabilities.len())
+        .filter(|(id, _)| retained_b.iter().any(|(other, _)| other == id))
+        .cloned()
+        .collect();
+    // Compare on the grid and at every step the returned diagram takes: a
+    // step off the grid is itself a deviation, and sampling on the grid
+    // alone would step over it.
+    let samples = composed.compared_on(composition_grid(
+        retained_a,
+        retained_b,
+        &composed.thresholds,
+    ));
+    let trust_levels: Vec<TrustLevel> = samples.iter().map(|t| TrustLevel::new(*t)).collect();
+    let retained_a_counts: Vec<usize> = samples
+        .iter()
+        .map(|t| stable_count_at_entry(retained_a, *t))
+        .collect();
+    let retained_b_counts: Vec<usize> = samples
+        .iter()
+        .map(|t| stable_count_at_entry(retained_b, *t))
+        .collect();
+    let shared_counts: Vec<usize> = samples
+        .iter()
+        .map(|t| stable_count_at_entry(&shared, *t))
+        .collect();
+    // The measured side is the returned diagram itself — not a second
+    // count model running beside it.
+    let measured: Vec<usize> = samples.iter().map(|t| composed.count_at(*t)).collect();
+    assemble_decomposition(
+        composition_multiplicity,
+        trust_levels,
+        retained_a_counts,
+        retained_b_counts,
+        shared_counts,
+        measured,
+    )
 }
 
 /// Trust levels to compare on: zero plus every distinct positive threshold
@@ -1275,6 +1317,75 @@ mod tests {
         assert_eq!(TrustLevel::new(3.0), TrustLevel::FULL);
         assert!(TrustLevel::new(f64::NAN).value().is_nan());
         assert!(!is_stable_at(TrustLevel::new(f64::NAN), TrustLevel::NONE));
+    }
+
+    /// Review round 3: the union grid had been wired in at `decompose`'s call
+    /// site only — dropping it there left every other test green. The
+    /// verdict path now takes the diagram as its one input, and this test
+    /// drives that path with a diagram that steps off the grid, as a
+    /// drifted producer would emit it.
+    #[test]
+    fn verdict_path_sees_a_step_off_the_grid() {
+        let retained_a = [("audit".to_string(), TrustLevel::new(0.5))];
+        let retained_b = [("deep".to_string(), TrustLevel::new(0.75))];
+        let thresholds = vec![
+            ("audit".to_string(), TrustLevel::new(0.5)),
+            ("deep".to_string(), TrustLevel::new(0.75)),
+        ];
+        // The emitted diagram steps 0.05 early.
+        let drifted = NamespaceDiagram {
+            thresholds: thresholds.clone(),
+            phase_diagram: phase_diagram_breakpoints(&[
+                ("audit".to_string(), TrustLevel::new(0.45)),
+                ("deep".to_string(), TrustLevel::new(0.7)),
+            ]),
+            walls: Vec::new(),
+        };
+        let d = measure(1, &retained_a, &retained_b, &drifted).unwrap();
+        let levels =
+            |trusts: &[TrustLevel]| -> Vec<f64> { trusts.iter().map(|t| t.value()).collect() };
+        // Compared at the grid and at both off-grid steps.
+        assert_eq!(levels(&d.trust_levels), vec![0.0, 0.45, 0.5, 0.7, 0.75]);
+        assert_eq!(d.predicted, vec![0, 0, 1, 1, 2]);
+        assert_eq!(d.composed, vec![0, 1, 1, 2, 2]);
+        assert_eq!(levels(&d.deviating), vec![0.45, 0.7]);
+
+        // The same sides behind a diagram that steps on the grid are additive.
+        let sound = NamespaceDiagram {
+            thresholds,
+            phase_diagram: phase_diagram_breakpoints(&[
+                ("audit".to_string(), TrustLevel::new(0.5)),
+                ("deep".to_string(), TrustLevel::new(0.75)),
+            ]),
+            walls: Vec::new(),
+        };
+        let d = measure(1, &retained_a, &retained_b, &sound).unwrap();
+        assert_eq!(levels(&d.trust_levels), vec![0.0, 0.5, 0.75]);
+        assert_eq!(d.composed, vec![0, 1, 2]);
+        assert!(d.deviating.is_empty());
+    }
+
+    /// `deviating_against` recomputes from the public `composed` on every
+    /// call; it does not re-read the `deviating` the decomposition was
+    /// returned with.
+    #[test]
+    fn rival_law_is_recomputed_not_cached() {
+        let mut d = assemble_decomposition(
+            1,
+            vec![TrustLevel::NONE],
+            vec![0],
+            vec![0],
+            vec![0],
+            vec![0],
+        )
+        .unwrap();
+        assert!(d.deviating.is_empty());
+        d.composed[0] = 1;
+        assert_eq!(
+            d.deviating_against(&d.predicted).unwrap(),
+            vec![TrustLevel::NONE]
+        );
+        assert!(d.deviating.is_empty());
     }
 
     #[test]

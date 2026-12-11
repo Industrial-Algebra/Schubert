@@ -313,6 +313,27 @@ mod deserialized {
     }
 }
 
+/// Raw walls are per capability, not per Schubert class: two capabilities
+/// indexed by the same class get a wall each, and one granted twice still
+/// gets a single wall.
+#[test]
+fn raw_walls_are_one_per_distinct_capability() {
+    let mut acl = controller(&[("one", &[2]), ("two", &[2])]).unwrap();
+    let p = holder(&mut acl, "p", &["one", "two", "one"]).unwrap();
+    let report = analyze_stability(&acl, &p).unwrap();
+
+    let mut walled: Vec<String> = report
+        .walls
+        .iter()
+        .map(|wall| wall.destabilized_class.to_string())
+        .collect();
+    walled.sort();
+    assert_eq!(walled, vec!["one", "two"]);
+    // Class (2) has codimension 2 and its own dimension 2: the wall sits at 2/2.
+    assert!(report.walls.iter().all(|wall| wall.trust_level == 1.0));
+    assert_eq!(report.total_capabilities, 2);
+}
+
 /// Pre-0.6.0 defect: `stable_capabilities_at` returned the first N granted
 /// capabilities, where N was the stable count. Here the point class σ(2,2)
 /// is granted first and is stable only at full trust; `read` is stable from

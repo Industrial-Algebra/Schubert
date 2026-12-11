@@ -47,7 +47,8 @@
   every entry `unstable_capabilities` is the complement of
   `stable_capabilities`. On the unit interval of trust the point class is
   stable exactly at full trust. `StabilityReport.walls` remains the raw amari
-  engine view — one wall per class except the point class, at the ratio
+  engine view — one wall per distinct capability of nonzero class dimension
+  (by capability id, not by class; none for the point class), at the ratio
   `codim(λ) / dim(λ)` of the class's own dimension — a different unit from
   the diagram's thresholds.
 - `is_stable_at` is defined for any `TrustLevel`, including a raw value
