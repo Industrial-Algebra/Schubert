@@ -36,8 +36,16 @@ assert!(!is_stable_at(TrustLevel::new(0.49), sign));
 ```
 
 `stability_threshold` validates its inputs: `InvalidGrassmannian` unless
-`k ≥ 1`, `n ≥ 2`, `k < n`; `InvalidPartition` unless the partition has at
-most `k` parts, each at most `n − k`, weakly decreasing.
+`k ≥ 1`, `n ≥ 2`, `k < n` and `k · (n − k)` is at most 2^53 (past that the
+quotient is not representable as an `f64`); `InvalidPartition` unless the
+partition has at most `k` parts, each at most `n − k`, weakly decreasing.
+The analysis functions return the same `InvalidPartition` for a held class
+that does not fit — `analyze_composed_stability` and
+`decompose_composed_stability` validate both principals before composing.
+
+`TrustLevel`'s tuple field is public: a raw value outside `[0, 1]` is
+compared as-is by `is_stable_at` — above `FULL` every positive-dimension
+class is stable, and a NaN or negative trust stabilizes nothing.
 
 ## analyze_stability
 
@@ -51,10 +59,13 @@ let report = analyze_stability(&acl, &principal)?;
 pub struct StabilityReport {
     pub principal: PrincipalId,
     /// Ascending by trust. Each entry is in force from its trust level up
-    /// to the next; the opening entry at 0.0 is the limit just above zero
-    /// (nothing is stable at exactly zero).
+    /// to the next, and `unstable_capabilities` is the complement of
+    /// `stable_capabilities`. The opening entry at 0.0 is the limit just
+    /// above zero (nothing is stable at exactly zero). With no positive
+    /// threshold — empty, or identity-only — it is the only entry.
     pub phase_diagram: Vec<StabilityBreakpoint>,
-    /// The raw amari engine walls, at codim/dim — a different unit.
+    /// The raw amari engine walls, at each class's ratio
+    /// codim(λ) / dim(λ) — a different unit from the thresholds above.
     pub walls: Vec<Wall>,
     pub total_capabilities: usize,
 }
@@ -80,7 +91,8 @@ grant order — empty at exactly `TrustLevel::NONE`.
 ## Batch (parallel feature)
 
 `AccessController::stability_batch(&[principal_ids])` returns the same
-reports as `analyze_stability`, computed in parallel.
+reports as `analyze_stability`, computed in parallel — one
+`Result<StabilityReport>` per id.
 
 ## Composed stability and additivity (Roadmap #17)
 
@@ -94,7 +106,8 @@ P_C(t) = P_A′(t) + P_B′(t) − P_shared(t),   shared = A′ ∩ B′
 ```
 
 That is a **theorem**, not a measurement. `analyze_composed_stability`
-checks it and reports `is_additive`; `decompose_composed_stability` returns
+checks it — against the diagram it returns, sampled on the decomposition's
+grid — and reports `is_additive`; `decompose_composed_stability` returns
 the per-trust-level arithmetic:
 
 ```rust

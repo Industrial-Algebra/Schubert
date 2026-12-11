@@ -16,7 +16,9 @@
   - **Phase diagrams were flat in trust.** The phase-window condition kept
     every positive-dimension class stable at every positive trust. Counts now
     follow **threshold semantics**: a capability is stable at positive trust
-    from `|λ| / (k·(n−k))` upward (inclusive).
+    from `|λ| / (k·(n−k))` upward (inclusive; `k·(n−k)` at most 2^53 — beyond
+    that the quotient is not representable and `stability_threshold` returns
+    `InvalidGrassmannian`).
   - **Stability labels followed grant order.** `StabilityBreakpoint` labels
     and `stable_capabilities_at` returned the first *N* granted capabilities,
     where *N* was the stable count — also in
@@ -35,11 +37,17 @@
 
 ### Changed
 
-- Phase diagrams that were a single plateau are now staircases, and the
-  opening entry sits at trust `0.0` (the limit just above zero). The point
-  class is stable exactly at full trust; nothing is stable at exactly zero
-  trust. `StabilityReport.walls` remains the raw amari engine view (walls at
-  `codim/dim`), a different unit from the diagram's thresholds.
+- Phase diagrams with more than one distinct threshold are now staircases
+  (an empty or identity-only holder still has the single opening entry).
+  That entry sits at trust `0.0` and records the limit just above zero —
+  nothing is stable at exactly zero. The point class is stable exactly at
+  full trust. `StabilityReport.walls` remains the raw amari engine view —
+  one wall per class at the ratio `codim(λ) / dim(λ)`, a different unit
+  from the diagram's thresholds.
+- `is_stable_at` is defined for any `TrustLevel`, including a raw value
+  outside the unit interval built through the public tuple field: it is
+  compared as-is (above `FULL` every positive-dimension class is stable; a
+  NaN or negative trust stabilizes nothing).
 
 ### Added
 

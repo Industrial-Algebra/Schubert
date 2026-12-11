@@ -112,22 +112,61 @@ fn threshold_rejects_invalid_input() {
         stability_threshold((0, 4), &[1]),
         Err(SchubertError::InvalidGrassmannian { k: 0, n: 4, .. })
     ));
-    assert!(stability_threshold((2, 2), &[1]).is_err());
-    assert!(stability_threshold((3, 2), &[1]).is_err());
-    assert!(stability_threshold((2, 1), &[1]).is_err());
+    assert!(matches!(
+        stability_threshold((2, 2), &[1]),
+        Err(SchubertError::InvalidGrassmannian { k: 2, n: 2, .. })
+    ));
+    assert!(matches!(
+        stability_threshold((3, 2), &[1]),
+        Err(SchubertError::InvalidGrassmannian { k: 3, n: 2, .. })
+    ));
+    assert!(matches!(
+        stability_threshold((2, 1), &[1]),
+        Err(SchubertError::InvalidGrassmannian { k: 2, n: 1, .. })
+    ));
     // A part wider than the box, an increasing partition, too many parts.
     assert!(matches!(
         stability_threshold((2, 4), &[3]),
         Err(SchubertError::InvalidPartition { partition, k: 2, n: 4, .. })
             if partition == vec![3]
     ));
-    assert!(stability_threshold((2, 4), &[1, 2]).is_err());
-    assert!(stability_threshold((2, 4), &[1, 1, 1]).is_err());
+    assert!(matches!(
+        stability_threshold((2, 4), &[1, 2]),
+        Err(SchubertError::InvalidPartition { partition, k: 2, n: 4, .. })
+            if partition == vec![1, 2]
+    ));
+    assert!(matches!(
+        stability_threshold((2, 4), &[1, 1, 1]),
+        Err(SchubertError::InvalidPartition { partition, k: 2, n: 4, .. })
+            if partition == vec![1, 1, 1]
+    ));
     // k · (n − k) does not fit in a usize.
     assert!(matches!(
         stability_threshold((2, usize::MAX), &[1]),
         Err(SchubertError::InvalidGrassmannian { k: 2, n, .. }) if n == usize::MAX
     ));
+}
+
+/// A threshold is an `f64` fraction. Past 2^53 the codimension and the
+/// dimension are no longer exactly representable, and casting before
+/// dividing rounded a non-point class up to `1.0` — the point class's
+/// threshold. Such a Grassmannian is rejected rather than mis-measured.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn threshold_rejects_dimensions_beyond_f64_precision() {
+    // dimension 2^53 + 1, codimension 2^53: the exact quotient is below 1.
+    assert!(matches!(
+        stability_threshold((1, 9_007_199_254_740_994), &[9_007_199_254_740_992]),
+        Err(SchubertError::InvalidGrassmannian { k: 1, n, .. })
+            if n == 9_007_199_254_740_994
+    ));
+    // 2^53 itself is exactly representable and stays accepted.
+    let exact = stability_threshold((1, 9_007_199_254_740_993), &[9_007_199_254_740_991]).unwrap();
+    assert_eq!(
+        exact.value(),
+        9_007_199_254_740_991.0 / 9_007_199_254_740_992.0
+    );
+    assert!(exact.value() < 1.0);
 }
 
 #[test]
@@ -145,6 +184,19 @@ fn stability_is_inclusive_at_the_threshold_and_absent_at_zero_trust() {
     let point = stability_threshold((2, 4), &[2, 2]).unwrap();
     assert!(!is_stable_at(TrustLevel::new(1.0 - 1e-9), point));
     assert!(is_stable_at(TrustLevel::FULL, point));
+}
+
+/// `TrustLevel`'s tuple field is public, so a caller can leave the `[0, 1]`
+/// domain the constructor clamps to. Outside it the predicate compares the
+/// raw value as-is: above `FULL` every positive-dimension class is stable,
+/// and a NaN or negative trust stabilizes nothing.
+#[test]
+fn raw_trust_outside_the_unit_interval_is_compared_as_is() {
+    let point = stability_threshold((2, 4), &[2, 2]).unwrap();
+    assert!(is_stable_at(TrustLevel(3.0), point));
+    assert!(is_stable_at(TrustLevel(f64::INFINITY), point));
+    assert!(!is_stable_at(TrustLevel(f64::NAN), point));
+    assert!(!is_stable_at(TrustLevel(-1.0), point));
 }
 
 /// Pre-0.6.0 defect: `stable_capabilities_at` returned the first N granted
@@ -403,6 +455,28 @@ fn defect_self_comparison_prediction_is_inclusion_exclusion() {
     assert!(report.non_additive_breakpoints.is_empty());
     assert_eq!(trusts(&report.phase_diagram_composed), vec![0.0, 0.5, 0.75]);
     assert_eq!(counts(&report.phase_diagram_composed), vec![0, 2, 3]);
+}
+
+/// The measured side of the decomposition is the composed diagram that
+/// `analyze_composed_stability` returns, sampled on the grid — not a second
+/// count model running beside it.
+#[test]
+fn decomposition_measures_the_returned_diagram() {
+    let (acl, alice, bob) = overlapping_fixture().unwrap();
+    let report = analyze_composed_stability(&acl, &alice, "handoff", &bob, "handoff").unwrap();
+    let d = decompose_composed_stability(&acl, &alice, "handoff", &bob, "handoff").unwrap();
+
+    assert_eq!(d.trust_levels.len(), d.composed.len());
+    for (trust, measured) in d.trust_levels.iter().zip(&d.composed) {
+        let in_force = report
+            .phase_diagram_composed
+            .phase_diagram
+            .iter()
+            .rev()
+            .find(|bp| bp.trust_level <= *trust)
+            .map(|bp| bp.stable_capabilities.len());
+        assert_eq!(Some(*measured), in_force, "at trust {}", trust.value());
+    }
 }
 
 /// Falsifiability: the detector must be able to fire. A law that forgets
