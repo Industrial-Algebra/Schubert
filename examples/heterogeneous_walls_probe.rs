@@ -1,20 +1,19 @@
 // Copyright (C) 2026 Industrial Algebra
 // SPDX-License-Identifier: Apache-2.0
 
-//! Heterogeneous walls probe — Thatch probe S4 (trust×time product).
+//! Heterogeneous walls probe — S4 (trust×time product).
 //!
-//! The first instrument that crosses a **time wall** (grant expiry, in
-//! cryptographic space) with a **trust wall** (partition stability, in
-//! controller space) in one composition harness. It extends the Roadmap #50
-//! baseline ("all compositions additive — walls are per-capability") from the
-//! pure-trust axis to the trust×time product.
+//! Crosses a **time wall** (grant expiry, in cryptographic space) with a
+//! **trust wall** (partition stability, in controller space) in one
+//! composition harness. The verdict rests on threshold semantics and a
+//! prediction built from the constituents (inclusion–exclusion), not on the
+//! engine comparing itself with itself.
 //!
 //! The seam under test: the expiring capability `temp_sign` shares partition
-//! λ=[2] with the permanent capability `audit`. Under per-capability walls the
-//! λ=[2] wall position in the composed diagram must survive `temp_sign`'s
-//! death (`audit` holds it). If the breakpoint set changes beyond the
-//! predictable capability-removal, that is heterogeneous emergence — a
-//! *finding*, not a bug.
+//! λ=[2] (threshold 1/2) with the permanent capability `audit`. When
+//! `temp_sign` dies, the composed breakpoint at 1/2 must survive (`audit`
+//! holds it) and only the stable count there may drop. A moved breakpoint or
+//! a failed prediction is an implementation defect — report it.
 //!
 //! Semantic bridge (ADR-0001): expired grant ⇒ capability dead ⇒ principal
 //! rebuilt without it. `verify_at` instruments the time wall; a second
@@ -142,20 +141,26 @@ fn main() -> schubert::Result<()> {
         println!("WALLS SUPERPOSE — the λ=[2] wall survives temp_sign's death via");
         println!("audit; the composed breakpoint set is unchanged across the time cliff.");
     } else {
-        println!("HETEROGENEOUS EMERGENCE DETECTED — report both breakpoint sets.");
+        println!("BREAKPOINTS MOVED across the time cliff — report both sets.");
         println!("  pre-cliff  breakpoints: {:?}", pre_bps);
         println!("  post-cliff breakpoints: {:?}", post_bps);
     }
 
-    if pre_bps == post_bps {
-        println!("\nRESULT: trust×time product is additive — under the current engine");
-        println!("baseline, the composed λ=[2] wall is unchanged by temp_sign's death;");
-        println!("the wall position is held by audit, not by the expiring grant. No");
-        println!("heterogeneous emergence in the trust×time product at this resolution.");
+    // The verdict needs both halves: the prediction built from the
+    // constituents must hold, and the wall positions must superpose.
+    let additive = report_pre.is_additive && report_post.is_additive;
+    if !additive {
+        println!("\nRESULT: NON-ADDITIVE — a composed diagram deviates from the");
+        println!("prediction built from its constituents. Under per-capability stability");
+        println!("that is an implementation defect; report the breakpoints above.");
+    } else if pre_bps == post_bps {
+        println!("\nRESULT: trust×time product is additive — the composed λ=[2] wall");
+        println!("(threshold 1/2) is unchanged by temp_sign's death; it is held by audit,");
+        println!("not by the expiring grant, and only the stable count there drops.");
+        println!("Checked by inclusion–exclusion from the constituents.");
     } else {
-        println!("\nRESULT: heterogeneous emergence in the trust×time product — the");
-        println!("composed breakpoint set is not determined by per-capability walls.");
-        println!("The deviation above is the finding; report it as such.");
+        println!("\nRESULT: additive, but the breakpoint set moved across the cliff —");
+        println!("report both sets above; that is the finding.");
     }
 
     Ok(())

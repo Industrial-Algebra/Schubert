@@ -1,0 +1,548 @@
+// Copyright (C) 2026 Industrial Algebra
+// SPDX-License-Identifier: Apache-2.0
+
+//! Regression tests for the Roadmap #17 instrument (threshold semantics).
+//!
+//! Each `defect_*` test pins a behaviour the pre-0.6.0 instrument got wrong:
+//! stability labelled by grant order rather than by class, phase diagrams
+//! flat in trust, and an additivity verdict that compared the engine with
+//! itself. The `additivity_*` tests pin what replaced them — a prediction
+//! built from the constituents, checked by inclusion–exclusion, and a
+//! detector proven able to fire.
+
+use schubert::stability::{
+    decompose_composed_stability, is_stable_at, stability_threshold, AdditiveDecomposition,
+    StabilityReport,
+};
+use schubert::{
+    analyze_composed_stability, analyze_stability, stable_capabilities_at, AccessController,
+    Capability, CapabilityId, CapabilityKind, PrincipalId, SchubertError, TrustLevel,
+};
+
+/// Controller on Gr(2,4) with the given `(id, partition)` capabilities
+/// registered in order, all `ReadLike`.
+fn controller(caps: &[(&str, &[usize])]) -> schubert::Result<AccessController> {
+    let mut acl = AccessController::new(2, 4)?;
+    for (id, partition) in caps {
+        acl.register_capability(Capability::new(
+            CapabilityId::new(*id)?,
+            *id,
+            partition.to_vec(),
+            CapabilityKind::ReadLike,
+        ))?;
+    }
+    Ok(acl)
+}
+
+/// A principal holding `caps`, granted in the given order.
+fn holder(acl: &mut AccessController, name: &str, caps: &[&str]) -> schubert::Result<PrincipalId> {
+    let id = PrincipalId::new(name)?;
+    acl.create_principal(id.clone())?;
+    for cap in caps {
+        acl.grant(&id, cap)?;
+    }
+    Ok(id)
+}
+
+/// Breakpoint trust levels of a report, in diagram order.
+fn trusts(report: &StabilityReport) -> Vec<f64> {
+    report
+        .phase_diagram
+        .iter()
+        .map(|bp| bp.trust_level.value())
+        .collect()
+}
+
+/// Stable count at each breakpoint of a report, in diagram order.
+fn counts(report: &StabilityReport) -> Vec<usize> {
+    report
+        .phase_diagram
+        .iter()
+        .map(|bp| bp.stable_capabilities.len())
+        .collect()
+}
+
+/// Trust levels of a decomposition.
+fn trusts_of(decomposition: &AdditiveDecomposition) -> Vec<f64> {
+    decomposition
+        .trust_levels
+        .iter()
+        .map(|t| t.value())
+        .collect()
+}
+
+/// A = {handoff(1), audit(2), sign(1,1)}, B = {handoff(1), sign(1,1), deep(2,1)},
+/// interface `handoff → handoff`. Retained: A′ = {audit, sign},
+/// B′ = {sign, deep}, shared = {sign}, C = {audit, sign, deep}.
+fn overlapping_fixture() -> schubert::Result<(AccessController, PrincipalId, PrincipalId)> {
+    let mut acl = controller(&[
+        ("handoff", &[1]),
+        ("audit", &[2]),
+        ("sign", &[1, 1]),
+        ("deep", &[2, 1]),
+    ])?;
+    let alice = holder(&mut acl, "alice", &["handoff", "audit", "sign"])?;
+    let bob = holder(&mut acl, "bob", &["handoff", "sign", "deep"])?;
+    Ok((acl, alice, bob))
+}
+
+#[test]
+fn threshold_is_the_codimension_fraction() {
+    // Gr(2,4): dimension 2 · (4 − 2) = 4.
+    assert_eq!(stability_threshold((2, 4), &[]).unwrap().value(), 0.0);
+    assert_eq!(stability_threshold((2, 4), &[1]).unwrap().value(), 0.25);
+    assert_eq!(stability_threshold((2, 4), &[2]).unwrap().value(), 0.5);
+    assert_eq!(stability_threshold((2, 4), &[1, 1]).unwrap().value(), 0.5);
+    assert_eq!(stability_threshold((2, 4), &[2, 1]).unwrap().value(), 0.75);
+    assert_eq!(stability_threshold((2, 4), &[2, 2]).unwrap().value(), 1.0);
+    // Gr(3,6): dimension 3 · 3 = 9.
+    assert_eq!(
+        stability_threshold((3, 6), &[1]).unwrap().value(),
+        1.0 / 9.0
+    );
+    assert_eq!(
+        stability_threshold((3, 6), &[3, 2, 1]).unwrap().value(),
+        6.0 / 9.0
+    );
+}
+
+#[test]
+fn threshold_rejects_invalid_input() {
+    assert!(matches!(
+        stability_threshold((0, 4), &[1]),
+        Err(SchubertError::InvalidGrassmannian { k: 0, n: 4, .. })
+    ));
+    assert!(stability_threshold((2, 2), &[1]).is_err());
+    assert!(stability_threshold((3, 2), &[1]).is_err());
+    assert!(stability_threshold((2, 1), &[1]).is_err());
+    // A part wider than the box, an increasing partition, too many parts.
+    assert!(matches!(
+        stability_threshold((2, 4), &[3]),
+        Err(SchubertError::InvalidPartition { partition, k: 2, n: 4, .. })
+            if partition == vec![3]
+    ));
+    assert!(stability_threshold((2, 4), &[1, 2]).is_err());
+    assert!(stability_threshold((2, 4), &[1, 1, 1]).is_err());
+    // k · (n − k) does not fit in a usize.
+    assert!(matches!(
+        stability_threshold((2, usize::MAX), &[1]),
+        Err(SchubertError::InvalidGrassmannian { k: 2, n, .. }) if n == usize::MAX
+    ));
+}
+
+#[test]
+fn stability_is_inclusive_at_the_threshold_and_absent_at_zero_trust() {
+    let sign = stability_threshold((2, 4), &[1, 1]).unwrap();
+    assert!(!is_stable_at(TrustLevel::NONE, sign));
+    assert!(!is_stable_at(TrustLevel::new(0.5 - 1e-9), sign));
+    assert!(is_stable_at(TrustLevel::new(0.5), sign));
+    assert!(is_stable_at(TrustLevel::FULL, sign));
+
+    let identity = stability_threshold((2, 4), &[]).unwrap();
+    assert!(!is_stable_at(TrustLevel::NONE, identity));
+    assert!(is_stable_at(TrustLevel::new(1e-9), identity));
+
+    let point = stability_threshold((2, 4), &[2, 2]).unwrap();
+    assert!(!is_stable_at(TrustLevel::new(1.0 - 1e-9), point));
+    assert!(is_stable_at(TrustLevel::FULL, point));
+}
+
+/// Pre-0.6.0 defect: `stable_capabilities_at` returned the first N granted
+/// capabilities, where N was the stable count. Here the point class σ(2,2)
+/// is granted first and is stable only at full trust; `read` is stable from
+/// 0.25.
+#[test]
+fn defect_positional_labels_stable_capabilities_at_is_truthful() {
+    let mut acl = controller(&[("point", &[2, 2]), ("read", &[1])]).unwrap();
+    let p = holder(&mut acl, "p", &["point", "read"]).unwrap();
+
+    assert_eq!(
+        stable_capabilities_at(&acl, &p, TrustLevel::NONE).unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        stable_capabilities_at(&acl, &p, TrustLevel::new(0.25)).unwrap(),
+        vec!["read"]
+    );
+    assert_eq!(
+        stable_capabilities_at(&acl, &p, TrustLevel::new(0.5)).unwrap(),
+        vec!["read"]
+    );
+    assert_eq!(
+        stable_capabilities_at(&acl, &p, TrustLevel::FULL).unwrap(),
+        vec!["point", "read"]
+    );
+}
+
+/// The same defect in the report: breakpoint labels are the actually-stable
+/// capabilities in grant order — not a prefix of the grant list.
+#[test]
+fn defect_positional_labels_report_labels_follow_the_class() {
+    let mut acl = controller(&[("point", &[2, 2]), ("read", &[1]), ("deep", &[2, 1])]).unwrap();
+    let p = holder(&mut acl, "p", &["point", "deep", "read"]).unwrap();
+    let report = analyze_stability(&acl, &p).unwrap();
+
+    assert_eq!(trusts(&report), vec![0.0, 0.25, 0.75, 1.0]);
+    assert_eq!(counts(&report), vec![0, 1, 2, 3]);
+    assert_eq!(report.phase_diagram[1].stable_capabilities, vec!["read"]);
+    assert_eq!(
+        report.phase_diagram[1].unstable_capabilities,
+        vec!["point", "deep"]
+    );
+    assert_eq!(
+        report.phase_diagram[2].stable_capabilities,
+        vec!["deep", "read"]
+    );
+    assert_eq!(
+        report.phase_diagram[3].unstable_capabilities,
+        Vec::<String>::new()
+    );
+    assert_eq!(report.total_capabilities, 3);
+}
+
+/// Pre-0.6.0 defect: under the phase-window condition every class with
+/// positive dimension was stable at every positive trust — one plateau.
+/// Threshold semantics makes the diagram a staircase.
+#[test]
+fn defect_flat_diagram_phase_diagram_is_trust_dependent() {
+    let mut acl = controller(&[("read", &[1]), ("sign", &[1, 1]), ("deep", &[2, 1])]).unwrap();
+    let p = holder(&mut acl, "p", &["read", "sign", "deep"]).unwrap();
+    let report = analyze_stability(&acl, &p).unwrap();
+
+    assert_eq!(trusts(&report), vec![0.0, 0.25, 0.5, 0.75]);
+    assert_eq!(counts(&report), vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn equal_codimensions_share_one_breakpoint() {
+    let mut acl = controller(&[("write", &[2]), ("sign", &[1, 1])]).unwrap();
+    let p = holder(&mut acl, "p", &["write", "sign"]).unwrap();
+    let report = analyze_stability(&acl, &p).unwrap();
+
+    assert_eq!(trusts(&report), vec![0.0, 0.5]);
+    assert_eq!(counts(&report), vec![0, 2]);
+}
+
+#[test]
+fn full_trust_stabilizes_every_capability() {
+    let mut acl = controller(&[
+        ("read", &[1]),
+        ("write", &[2]),
+        ("sign", &[1, 1]),
+        ("manage", &[2, 1]),
+        ("admin", &[2, 2]),
+    ])
+    .unwrap();
+    let p = holder(&mut acl, "p", &["read", "write", "sign", "manage", "admin"]).unwrap();
+
+    assert_eq!(
+        stable_capabilities_at(&acl, &p, TrustLevel::FULL)
+            .unwrap()
+            .len(),
+        5
+    );
+    assert_eq!(
+        stable_capabilities_at(&acl, &p, TrustLevel::NONE)
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+/// `walls` is the raw amari engine view (documented as a different unit):
+/// one wall per positive-dimension capability, none for the point class.
+#[test]
+fn walls_field_is_the_raw_engine_view() {
+    let mut acl = controller(&[("read", &[1]), ("sign", &[1, 1]), ("admin", &[2, 2])]).unwrap();
+    let p = holder(&mut acl, "p", &["read", "sign", "admin"]).unwrap();
+    let report = analyze_stability(&acl, &p).unwrap();
+
+    let mut ids: Vec<String> = report
+        .walls
+        .iter()
+        .map(|w| w.destabilized_class.to_string())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, vec!["read", "sign"]);
+}
+
+/// The identity class (empty partition, threshold 0) is stable at every
+/// positive trust and never at exactly zero: the report's opening entry is
+/// the limit just above zero, and the query at exactly zero is empty.
+#[test]
+fn identity_class_opens_the_diagram() {
+    let mut acl = controller(&[("unit", &[]), ("read", &[1])]).unwrap();
+    let p = holder(&mut acl, "p", &["unit", "read"]).unwrap();
+    let report = analyze_stability(&acl, &p).unwrap();
+
+    assert_eq!(trusts(&report), vec![0.0, 0.25]);
+    assert_eq!(counts(&report), vec![1, 2]);
+    assert_eq!(report.phase_diagram[0].stable_capabilities, vec!["unit"]);
+    assert_eq!(report.phase_diagram[0].unstable_capabilities, vec!["read"]);
+    assert_eq!(
+        report.phase_diagram[1].unstable_capabilities,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        stable_capabilities_at(&acl, &p, TrustLevel::NONE).unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        stable_capabilities_at(&acl, &p, TrustLevel::new(1e-9)).unwrap(),
+        vec!["unit"]
+    );
+}
+
+/// Registration delegates validation to amari, which accepts a partition
+/// with more than `k` parts; the raw engine then underflows computing its
+/// dimension. The instrument must return the typed error, never panic.
+#[test]
+fn out_of_box_partition_errors_instead_of_panicking() {
+    let mut acl = controller(&[("weird", &[2, 2, 1])]).unwrap();
+    let p = holder(&mut acl, "p", &["weird"]).unwrap();
+
+    assert!(matches!(
+        analyze_stability(&acl, &p),
+        Err(SchubertError::InvalidPartition { k: 2, n: 4, .. })
+    ));
+    assert!(matches!(
+        stable_capabilities_at(&acl, &p, TrustLevel::FULL),
+        Err(SchubertError::InvalidPartition { k: 2, n: 4, .. })
+    ));
+}
+
+/// The composed analysis validates both ORIGINAL namespaces before
+/// composing: an out-of-box class must be caught even when it is the
+/// consumed interface, which the retained views never contain.
+#[test]
+fn composed_analysis_rejects_an_out_of_box_interface_class() {
+    let mut acl = controller(&[("weird", &[2, 2, 1])]).unwrap();
+    let alice = holder(&mut acl, "alice", &["weird"]).unwrap();
+    let bob = holder(&mut acl, "bob", &["weird"]).unwrap();
+
+    assert!(matches!(
+        decompose_composed_stability(&acl, &alice, "weird", &bob, "weird"),
+        Err(SchubertError::InvalidPartition { k: 2, n: 4, .. })
+    ));
+    assert!(matches!(
+        analyze_composed_stability(&acl, &alice, "weird", &bob, "weird"),
+        Err(SchubertError::InvalidPartition { k: 2, n: 4, .. })
+    ));
+
+    // A valid, B invalid: B's validation is exercised in its own right.
+    let mut acl = controller(&[("read", &[1]), ("weird", &[2, 2, 1])]).unwrap();
+    let alice = holder(&mut acl, "alice", &["read"]).unwrap();
+    let bob = holder(&mut acl, "bob", &["weird"]).unwrap();
+    assert!(matches!(
+        decompose_composed_stability(&acl, &alice, "read", &bob, "weird"),
+        Err(SchubertError::InvalidPartition { k: 2, n: 4, .. })
+    ));
+    assert!(matches!(
+        analyze_composed_stability(&acl, &alice, "read", &bob, "weird"),
+        Err(SchubertError::InvalidPartition { k: 2, n: 4, .. })
+    ));
+}
+
+/// Both principals are resolved before either is validated: an unknown
+/// principal is reported as such even when the other holds an invalid class.
+#[test]
+fn composition_analysis_reports_lookup_errors_before_validation() {
+    let mut acl = controller(&[("weird", &[2, 2, 1])]).unwrap();
+    let alice = holder(&mut acl, "alice", &["weird"]).unwrap();
+    let ghost = PrincipalId::new("ghost").unwrap();
+
+    assert!(matches!(
+        decompose_composed_stability(&acl, &alice, "weird", &ghost, "weird"),
+        Err(SchubertError::PrincipalNotFound(name)) if name == "ghost"
+    ));
+    assert!(matches!(
+        analyze_composed_stability(&acl, &alice, "weird", &ghost, "weird"),
+        Err(SchubertError::PrincipalNotFound(name)) if name == "ghost"
+    ));
+}
+
+/// `AccessController::grant` accepts the same capability twice. The report
+/// counts a capability once — in the labels, the counts, and the walls.
+#[test]
+fn duplicate_grants_are_counted_once_in_the_report() {
+    let mut acl = controller(&[("audit", &[2]), ("read", &[1])]).unwrap();
+    let p = holder(&mut acl, "p", &["audit", "read", "audit"]).unwrap();
+    let report = analyze_stability(&acl, &p).unwrap();
+
+    assert_eq!(report.total_capabilities, 2);
+    assert_eq!(trusts(&report), vec![0.0, 0.25, 0.5]);
+    assert_eq!(counts(&report), vec![0, 1, 2]);
+    assert_eq!(report.walls.len(), 2);
+    assert_eq!(
+        stable_capabilities_at(&acl, &p, TrustLevel::FULL).unwrap(),
+        vec!["audit", "read"]
+    );
+}
+
+/// Pre-0.6.0 defect: `is_additive` compared the engine's count on the
+/// composed namespace with the same count on the same namespace — true by
+/// construction. The prediction is now built from the constituents and is
+/// inclusion–exclusion.
+#[test]
+fn defect_self_comparison_prediction_is_inclusion_exclusion() {
+    let (acl, alice, bob) = overlapping_fixture().unwrap();
+    let d = decompose_composed_stability(&acl, &alice, "handoff", &bob, "handoff").unwrap();
+
+    assert_eq!(trusts_of(&d), vec![0.0, 0.5, 0.75]);
+    assert_eq!(d.retained_a, vec![0, 2, 2]);
+    assert_eq!(d.retained_b, vec![0, 1, 2]);
+    assert_eq!(d.shared, vec![0, 1, 1]);
+    assert_eq!(d.predicted, vec![0, 2, 3]);
+    assert_eq!(d.composed, vec![0, 2, 3]);
+    assert_eq!(d.deviating, Vec::<TrustLevel>::new());
+    let composed = schubert::compose(&acl, &alice, "handoff", &bob, "handoff").unwrap();
+    assert_eq!(d.composition_multiplicity, composed.multiplicity);
+
+    let report = analyze_composed_stability(&acl, &alice, "handoff", &bob, "handoff").unwrap();
+    assert!(report.is_additive);
+    assert!(report.non_additive_breakpoints.is_empty());
+    assert_eq!(trusts(&report.phase_diagram_composed), vec![0.0, 0.5, 0.75]);
+    assert_eq!(counts(&report.phase_diagram_composed), vec![0, 2, 3]);
+}
+
+/// Falsifiability: the detector must be able to fire. A law that forgets
+/// the shared capability double-counts it and is caught at every trust
+/// level where it is stable; the additive law is not.
+#[test]
+fn additivity_detector_fires_on_a_false_law() {
+    let (acl, alice, bob) = overlapping_fixture().unwrap();
+    let d = decompose_composed_stability(&acl, &alice, "handoff", &bob, "handoff").unwrap();
+
+    let naive: Vec<usize> = d
+        .retained_a
+        .iter()
+        .zip(&d.retained_b)
+        .map(|(a, b)| a + b)
+        .collect();
+    assert_eq!(naive, vec![0, 3, 4]);
+    assert_eq!(
+        d.deviating_against(&naive).unwrap(),
+        vec![TrustLevel::new(0.5), TrustLevel::new(0.75)]
+    );
+
+    assert!(d.deviating_against(&d.predicted).unwrap().is_empty());
+    assert_eq!(
+        d.deviating_against(&[9, 9, 9]).unwrap(),
+        vec![
+            TrustLevel::new(0.0),
+            TrustLevel::new(0.5),
+            TrustLevel::new(0.75)
+        ]
+    );
+}
+
+#[test]
+fn additivity_detector_rejects_a_mis_shaped_law() {
+    let (acl, alice, bob) = overlapping_fixture().unwrap();
+    let d = decompose_composed_stability(&acl, &alice, "handoff", &bob, "handoff").unwrap();
+
+    assert!(matches!(
+        d.deviating_against(&[0, 3]),
+        Err(SchubertError::InvalidStabilityLaw {
+            expected: 3,
+            got: 2
+        })
+    ));
+}
+
+/// The comparison is not a self-comparison: perturb the measured side
+/// through its public field and the additive law is reported as deviating
+/// exactly there. A malformed measured side is a typed error, not a silent
+/// empty verdict.
+#[test]
+fn additivity_comparison_is_independent_of_the_measurement() {
+    let (acl, alice, bob) = overlapping_fixture().unwrap();
+    let mut d = decompose_composed_stability(&acl, &alice, "handoff", &bob, "handoff").unwrap();
+
+    d.composed[2] = 2; // as if the engine lost `deep` above its threshold
+    assert_eq!(
+        d.deviating_against(&d.predicted).unwrap(),
+        vec![TrustLevel::new(0.75)]
+    );
+
+    d.composed.clear();
+    assert!(matches!(
+        d.deviating_against(&d.predicted),
+        Err(SchubertError::InvalidStabilityLaw {
+            expected: 3,
+            got: 0
+        })
+    ));
+}
+
+/// With no shared retained capability the overlap term is zero and the
+/// prediction is the plain sum of the retained constituents.
+#[test]
+fn additivity_disjoint_retained_sets_have_no_overlap_term() {
+    let mut acl = controller(&[("read", &[1]), ("audit", &[2]), ("manage", &[2, 1])]).unwrap();
+    let wall_a = holder(&mut acl, "wall-a", &["read", "audit"]).unwrap();
+    let wall_b = holder(&mut acl, "wall-b", &["read", "manage"]).unwrap();
+
+    let d = decompose_composed_stability(&acl, &wall_a, "read", &wall_b, "read").unwrap();
+    assert_eq!(trusts_of(&d), vec![0.0, 0.5, 0.75]);
+    assert_eq!(d.retained_a, vec![0, 1, 1]);
+    assert_eq!(d.retained_b, vec![0, 0, 1]);
+    assert_eq!(d.shared, vec![0, 0, 0]);
+    assert_eq!(d.predicted, vec![0, 1, 2]);
+    assert_eq!(d.composed, vec![0, 1, 2]);
+    assert!(d.deviating.is_empty());
+}
+
+/// A state reachable through the public API: `grant` accepts the same
+/// capability twice. The instrument counts a capability once, so the set
+/// law must survive duplicates — in either orientation.
+#[test]
+fn duplicate_grants_do_not_break_the_set_law() {
+    // A = {handoff, audit}; B = {handoff, sign, audit, audit}.
+    let mut acl = controller(&[("handoff", &[1]), ("audit", &[2]), ("sign", &[1, 1])]).unwrap();
+    let alice = holder(&mut acl, "alice", &["handoff", "audit"]).unwrap();
+    let bob = holder(&mut acl, "bob", &["handoff", "sign", "audit", "audit"]).unwrap();
+
+    let d = decompose_composed_stability(&acl, &alice, "handoff", &bob, "handoff").unwrap();
+    // A′ = {audit}, B′ = {sign, audit}, shared = {audit}, C = {audit, sign}.
+    assert_eq!(trusts_of(&d), vec![0.0, 0.5]);
+    assert_eq!(d.retained_a, vec![0, 1]);
+    assert_eq!(d.retained_b, vec![0, 2]);
+    assert_eq!(d.shared, vec![0, 1]);
+    assert_eq!(d.predicted, vec![0, 2]);
+    assert_eq!(d.composed, vec![0, 2]);
+    assert!(d.deviating.is_empty());
+
+    // The same composition with the duplicated side as A.
+    let d = decompose_composed_stability(&acl, &bob, "handoff", &alice, "handoff").unwrap();
+    assert_eq!(d.retained_a, vec![0, 2]);
+    assert_eq!(d.retained_b, vec![0, 1]);
+    assert_eq!(d.shared, vec![0, 1]);
+    assert_eq!(d.predicted, vec![0, 2]);
+    assert_eq!(d.composed, vec![0, 2]);
+    assert!(d.deviating.is_empty());
+}
+
+/// If the consumed interface capability was granted twice, no copy of it is
+/// retained: `Namespace::revoke` removes one entry, the retained view must
+/// remove them all.
+#[test]
+fn duplicate_interface_grant_leaves_no_retained_copy() {
+    let mut acl = controller(&[("handoff", &[1]), ("audit", &[2]), ("sign", &[1, 1])]).unwrap();
+    let alice = holder(&mut acl, "alice", &["handoff", "handoff", "audit"]).unwrap();
+    let bob = holder(&mut acl, "bob", &["handoff", "sign"]).unwrap();
+
+    let d = decompose_composed_stability(&acl, &alice, "handoff", &bob, "handoff").unwrap();
+    // A′ = {audit}, B′ = {sign}, shared = {} — handoff survives nowhere.
+    assert_eq!(trusts_of(&d), vec![0.0, 0.5]);
+    assert_eq!(d.retained_a, vec![0, 1]);
+    assert_eq!(d.retained_b, vec![0, 1]);
+    assert_eq!(d.shared, vec![0, 0]);
+    assert_eq!(d.predicted, vec![0, 2]);
+    assert_eq!(d.composed, vec![0, 2]);
+    assert!(d.deviating.is_empty());
+
+    let report = analyze_composed_stability(&acl, &alice, "handoff", &bob, "handoff").unwrap();
+    assert_eq!(report.phase_diagram_composed.total_capabilities, 2);
+    assert!(report.is_additive);
+}

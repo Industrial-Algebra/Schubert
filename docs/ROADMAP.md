@@ -447,10 +447,23 @@ Wallace/Dominic/Ijima 2026-08 build wave.
 ### 17. Compositional Wall-Crossing
 
 **v0.5.0 instrumentation:** `analyze_composed_stability` (probe; landed) + the
-`wall_crossing_probe` example (sweep). Measured baseline under the current
-engine: **additive** — walls are per-capability, and overlapping retained
-capabilities are deduplicated in the baseline (union semantics). An
-interaction-aware engine is what would produce genuine non-additivity.
+`wall_crossing_probe` example (sweep).
+
+**v0.6.0 instrument repair.** The v0.5.0 "measured baseline: additive"
+carried no information — three stacked defects, each fixed and
+regression-pinned (`tests/stability_instrument_regression.rs`): the
+additivity test compared the engine's count on the composed namespace with
+the same count on the same namespace; the phase-window condition kept every
+positive-dimension class stable at every positive trust (one plateau); and
+breakpoint labels were a prefix of the grant list rather than the stable
+set. Under threshold semantics (stable at positive trust from `|λ| / (k·(n−k))`
+upward) the
+phase diagram is a real staircase, and additivity is a **theorem** —
+per-capability stability makes `P_C = P_A′ + P_B′ − P_shared`
+inclusion–exclusion, which `AdditiveDecomposition` checks from the
+constituents and exposes through `deviating_against(law)` for testing rival
+laws. Genuine non-additivity requires an interaction-aware engine; that is
+the remaining #17 work.
 
 **Expanded:** see
 [`docs/design/wall-crossing-diffusion-composition.md`](design/wall-crossing-diffusion-composition.md)

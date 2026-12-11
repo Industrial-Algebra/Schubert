@@ -2,16 +2,20 @@
 // Copyright (C) 2026 Industrial Algebra
 // SPDX-License-Identifier: Apache-2.0
 
-//! Regression tests for the heterogeneous walls probe (Thatch probe S4).
+//! Regression tests for the heterogeneous walls probe (S4).
 //!
-//! Pins the trust×time product baseline: the expiring capability `temp_sign`
-//! shares partition λ=[2] with the permanent capability `audit`. When
-//! `temp_sign` dies at the time wall, the composed breakpoint set must not
-//! move, because `audit` still holds the λ=[2] wall. A deviation would be
-//! heterogeneous emergence — a finding, not a bug.
+//! Pins the trust×time product: the expiring capability `temp_sign` shares
+//! partition λ=[2] (threshold 1/2) with the permanent capability `audit`.
+//! When `temp_sign` dies at the time wall, the composed breakpoint set must
+//! not move, because `audit` still holds the λ=[2] wall — only the stable
+//! count there drops. The verdict rests on threshold semantics and a
+//! prediction built from the constituents (inclusion–exclusion), not on the
+//! engine comparing itself with itself.
 
 use schubert::crypto::{CapabilityIssuer, GrantVerifier};
-use schubert::stability::{analyze_composed_stability, ComposedStabilityReport};
+use schubert::stability::{
+    analyze_composed_stability, decompose_composed_stability, ComposedStabilityReport,
+};
 use schubert::{
     AccessController, Capability, CapabilityId, CapabilityKind, PrincipalId, SchubertError,
 };
@@ -134,6 +138,8 @@ fn walls_superpose_across_time_cliff() {
         breakpoint_values(&report_post),
         "the λ=[2] wall must survive temp_sign's death via audit"
     );
+    // λ=[2] has codimension 2 of 4; λ=[2,1] has 3 of 4.
+    assert_eq!(breakpoint_values(&report_pre), vec![0.0, 0.5, 0.75]);
 }
 
 #[test]
@@ -156,4 +162,58 @@ fn ks_additivity_holds_in_both_slices() {
         report_post.is_additive,
         "post-cliff composition must be additive"
     );
+}
+
+/// Stable count at each composed breakpoint, in diagram order.
+fn breakpoint_counts(report: &ComposedStabilityReport) -> Vec<usize> {
+    report
+        .phase_diagram_composed
+        .phase_diagram
+        .iter()
+        .map(|bp| bp.stable_capabilities.len())
+        .collect()
+}
+
+#[test]
+fn cliff_changes_counts_not_breakpoints() {
+    let acl_pre = build_controller(true).expect("controller");
+    let acl_post = build_controller(false).expect("controller");
+    let pa = PrincipalId::new("wall-a").expect("valid id");
+    let pb = PrincipalId::new("wall-b").expect("valid id");
+
+    let report_pre =
+        analyze_composed_stability(&acl_pre, &pa, "read", &pb, "read").expect("pre analysis");
+    let report_post =
+        analyze_composed_stability(&acl_post, &pa, "read", &pb, "read").expect("post analysis");
+
+    // Pre: {temp_sign, audit} turn on at 1/2, {manage} at 3/4.
+    assert_eq!(breakpoint_counts(&report_pre), vec![0, 2, 3]);
+    // Post: temp_sign is gone; audit alone holds the 1/2 breakpoint.
+    assert_eq!(breakpoint_counts(&report_post), vec![0, 1, 2]);
+}
+
+#[test]
+fn additivity_is_inclusion_exclusion_in_both_slices() {
+    let acl_pre = build_controller(true).expect("controller");
+    let acl_post = build_controller(false).expect("controller");
+    let pa = PrincipalId::new("wall-a").expect("valid id");
+    let pb = PrincipalId::new("wall-b").expect("valid id");
+
+    let d_pre = decompose_composed_stability(&acl_pre, &pa, "read", &pb, "read")
+        .expect("pre decomposition");
+    assert_eq!(d_pre.retained_a, vec![0, 2, 2]);
+    assert_eq!(d_pre.retained_b, vec![0, 0, 1]);
+    assert_eq!(d_pre.shared, vec![0, 0, 0]);
+    assert_eq!(d_pre.predicted, vec![0, 2, 3]);
+    assert_eq!(d_pre.composed, vec![0, 2, 3]);
+    assert!(d_pre.deviating.is_empty());
+
+    let d_post = decompose_composed_stability(&acl_post, &pa, "read", &pb, "read")
+        .expect("post decomposition");
+    assert_eq!(d_post.retained_a, vec![0, 1, 1]);
+    assert_eq!(d_post.retained_b, vec![0, 0, 1]);
+    assert_eq!(d_post.shared, vec![0, 0, 0]);
+    assert_eq!(d_post.predicted, vec![0, 1, 2]);
+    assert_eq!(d_post.composed, vec![0, 1, 2]);
+    assert!(d_post.deviating.is_empty());
 }

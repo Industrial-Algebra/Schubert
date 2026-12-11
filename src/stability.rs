@@ -4,43 +4,54 @@
 //! Wall-crossing stability analysis.
 //!
 //! In geometric access control, capabilities have varying sensitivity to
-//! trust degradation. A capability with high codimension relative to its
-//! dimension becomes unstable at a lower trust threshold than one with low
-//! codimension. The wall-crossing engine computes exactly where these
-//! transitions occur.
+//! trust degradation: the higher a capability's codimension, the more trust
+//! it needs to be stable. The wall-crossing engine computes exactly where
+//! each capability turns on.
 //!
 //! # Mathematical Background
 //!
-//! For each capability σ_λ, the stability condition is:
+//! A capability indexed by the partition λ on `Gr(k, n)` has **codimension**
+//! `|λ| = Σ λᵢ` and lives on a Grassmannian of dimension `k · (n − k)`. Its
+//! stability **threshold** is the codimension fraction
 //!
 //! ```text
-//! phase = (1/π) · arctan(t · dim(σ_λ) / codim(σ_λ)) + 1/2
+//! threshold(λ) = |λ| / (k · (n − k))
 //! ```
 //!
-//! where t is the trust level. When phase drops below critical thresholds,
-//! the capability transitions from stable to unstable. A **wall** is the
-//! trust level where this transition occurs.
+//! and it is **stable** at trust `t` iff `t > 0` and `t ≥ threshold(λ)`
+//! ([`is_stable_at`]). The identity class is stable at every positive trust;
+//! the point class is stable exactly at [`TrustLevel::FULL`]; nothing is
+//! stable at exactly [`TrustLevel::NONE`]. A **wall** is the trust level
+//! where a capability's stability turns on.
 //!
-//! The **phase diagram** is the piecewise-constant function mapping trust
-//! levels to counts of stable capabilities. Breakpoints in the diagram
-//! correspond to walls where individual capabilities cross stability
-//! thresholds.
+//! The **phase diagram** is the piecewise-constant, non-decreasing function
+//! mapping trust levels to counts of stable capabilities. Its breakpoints
+//! are the distinct thresholds present in a namespace.
+//!
+//! # Additivity
+//!
+//! Stability is per-capability, so for a composition `C = A ∘_S B` the
+//! composed diagram is fixed by inclusion–exclusion — a theorem, not a
+//! measurement. [`analyze_composed_stability`] checks it;
+//! [`decompose_composed_stability`] exposes the arithmetic, and
+//! [`AdditiveDecomposition::deviating_against`] tests any rival law.
 //!
 //! # Practical Use
 //!
 //! Stability analysis answers: "If I only trust this principal to degree
 //! t, which of their capabilities should I still honor?" Lower-codimension
-//! capabilities (ReadLike) are more stable under trust degradation than
-//! higher-codimension ones (AdminLike).
+//! capabilities are stable at lower trust than higher-codimension ones.
 
 use crate::controller::AccessController;
 use crate::error::{Result, SchubertError};
 use crate::principal::PrincipalId;
-use amari_enumerative::{CapabilityId, Namespace, StabilityCondition, Wall, WallCrossingEngine};
+use amari_enumerative::{Namespace, Wall, WallCrossingEngine};
 
 /// Trust level from 0.0 (no trust) to 1.0 (full trust).
 ///
-/// At `FULL` (1.0), all capabilities are stable. As trust decreases,
+/// At `FULL` (1.0) every capability is stable; at exactly `NONE` (0.0)
+/// none is. Between them each capability turns on at its
+/// [threshold](stability_threshold), so as trust decreases,
 /// higher-codimension capabilities become unstable first.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -68,6 +79,101 @@ impl Default for TrustLevel {
     }
 }
 
+/// The trust threshold of a Schubert class: its codimension as a fraction
+/// of the Grassmannian's dimension.
+///
+/// For `grassmannian == (k, n)` (ambient `n`) the threshold of `partition`
+/// is `|partition| / (k · (n − k))`. A capability is stable at trust `t`
+/// exactly when `t > 0` and `t ≥` its threshold ([`is_stable_at`]). The
+/// threshold is `0.0` for the identity class — stable at every positive
+/// trust, never at exactly zero — `1.0` for the point class, and strictly
+/// between otherwise; equal codimensions share a threshold.
+///
+/// # Examples
+///
+/// ```
+/// use schubert::stability::stability_threshold;
+///
+/// # fn main() -> schubert::Result<()> {
+/// // Gr(2,4) has dimension 2 · (4 − 2) = 4.
+/// assert_eq!(stability_threshold((2, 4), &[])?.value(), 0.0);
+/// assert_eq!(stability_threshold((2, 4), &[1])?.value(), 0.25);
+/// assert_eq!(stability_threshold((2, 4), &[2, 1])?.value(), 0.75);
+/// // The point class is stable exactly at full trust.
+/// assert_eq!(stability_threshold((2, 4), &[2, 2])?.value(), 1.0);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// Returns [`SchubertError::InvalidGrassmannian`] unless `k ≥ 1`, `n ≥ 2`
+/// and `k < n` (the domain [`AccessController::new`] enforces) and
+/// `k · (n − k)` is representable, and [`SchubertError::InvalidPartition`]
+/// unless `partition` has at most `k` parts, each at most `n − k`, weakly
+/// decreasing.
+pub fn stability_threshold(
+    grassmannian: (usize, usize),
+    partition: &[usize],
+) -> Result<TrustLevel> {
+    let (k, n) = grassmannian;
+    if k == 0 || n < 2 || k >= n {
+        return Err(SchubertError::InvalidGrassmannian {
+            k,
+            n,
+            reason: "require k ≥ 1, n ≥ 2, k < n".into(),
+        });
+    }
+    let slack = n - k;
+    let fits_box = partition.len() <= k
+        && partition.iter().all(|&part| part <= slack)
+        && partition.windows(2).all(|pair| pair[0] >= pair[1]);
+    if !fits_box {
+        return Err(SchubertError::InvalidPartition {
+            partition: partition.to_vec(),
+            k,
+            n,
+            reason: "require at most k parts, each at most n − k, weakly decreasing".into(),
+        });
+    }
+    let Some(dimension) = k.checked_mul(slack) else {
+        return Err(SchubertError::InvalidGrassmannian {
+            k,
+            n,
+            reason: "k · (n − k) must be representable as a usize".into(),
+        });
+    };
+    // Fits the box, so the codimension is at most `dimension`: no overflow.
+    let codimension: usize = partition.iter().sum();
+    Ok(TrustLevel::new(codimension as f64 / dimension as f64))
+}
+
+/// Stability under threshold semantics: does `trust` meet `threshold`?
+///
+/// Stable iff trust is strictly positive and at least the threshold, so a
+/// capability is stable *from its threshold upward* (the wall itself
+/// counts), the identity class is stable at every positive trust, and
+/// nothing is stable at exactly [`TrustLevel::NONE`].
+///
+/// # Examples
+///
+/// ```
+/// use schubert::stability::{is_stable_at, stability_threshold, TrustLevel};
+///
+/// # fn main() -> schubert::Result<()> {
+/// let sign = stability_threshold((2, 4), &[1, 1])?; // codimension fraction 1/2
+/// assert!(!is_stable_at(TrustLevel::new(0.49), sign));
+/// assert!(is_stable_at(TrustLevel::new(0.5), sign)); // inclusive at the wall
+/// assert!(is_stable_at(TrustLevel::FULL, sign));
+/// assert!(!is_stable_at(TrustLevel::NONE, sign));
+/// # Ok(())
+/// # }
+/// ```
+#[must_use]
+pub fn is_stable_at(trust: TrustLevel, threshold: TrustLevel) -> bool {
+    trust.value() > 0.0 && trust.value() >= threshold.value()
+}
+
 /// A breakpoint in the stability phase diagram.
 ///
 /// At each breakpoint, the set of stable capabilities changes as
@@ -93,9 +199,14 @@ pub struct StabilityBreakpoint {
 pub struct StabilityReport {
     /// The principal analyzed.
     pub principal: PrincipalId,
-    /// Breakpoints in descending trust order.
+    /// Breakpoints in ascending trust order, opening at trust `0.0`.
+    ///
+    /// Each entry is in force from its trust level up to the next; the
+    /// opening entry is the limit just above zero trust.
     pub phase_diagram: Vec<StabilityBreakpoint>,
-    /// Individual walls detected for each capability.
+    /// The raw `amari_enumerative::WallCrossingEngine` walls, at `codim/dim`
+    /// — a different unit from the diagram, which counts under
+    /// [`stability_threshold`]. Per capability: none for the point class.
     #[cfg_attr(feature = "serde", serde(skip, default))]
     pub walls: Vec<Wall>,
     /// Total capabilities held by the principal.
@@ -138,78 +249,145 @@ pub fn analyze_stability(
         .principal(principal_id)
         .ok_or_else(|| SchubertError::PrincipalNotFound(principal_id.to_string()))?;
 
-    let engine = WallCrossingEngine::new(acl.grassmannian());
-    let walls = engine.compute_walls(&principal.namespace);
-    let diagram = engine.phase_diagram(&principal.namespace);
-
-    Ok(build_stability_report(
-        principal_id,
-        &principal.namespace,
-        principal.capability_count(),
-        walls,
-        diagram,
-    ))
+    build_stability_report(principal_id, &principal.namespace)
 }
 
-/// Build a [`StabilityReport`] from a namespace and its computed walls/diagram.
+/// Build a [`StabilityReport`] for a namespace under threshold semantics.
 ///
-/// Shared by [`analyze_stability`] (a principal in the controller) and
-/// [`analyze_composed_stability`] (a synthesized composed namespace).
-fn build_stability_report(
+/// Shared by [`analyze_stability`], [`analyze_composed_stability`] and
+/// `AccessController::stability_batch`, so every report labels stability
+/// the same way: a capability is listed stable at a breakpoint iff its
+/// [threshold](stability_threshold) is met there. A capability held more
+/// than once counts once, and every held class is validated before the raw
+/// engine sees it.
+///
+/// # Errors
+///
+/// Returns the [`stability_threshold`] error for any held class that does
+/// not fit the namespace's Grassmannian.
+pub(crate) fn build_stability_report(
     principal_id: &PrincipalId,
     namespace: &Namespace,
-    total_capabilities: usize,
-    walls: Vec<Wall>,
-    diagram: Vec<(f64, usize)>,
-) -> StabilityReport {
+) -> Result<StabilityReport> {
+    let thresholds = namespace_thresholds(namespace)?;
+    let mut walls = WallCrossingEngine::new(namespace.grassmannian).compute_walls(namespace);
+    // One wall per distinct capability, whatever duplicates the namespace holds.
     let mut seen = std::collections::HashSet::new();
-    let phase_diagram = diagram
-        .into_iter()
-        .filter_map(|(trust, stable_count)| {
-            if !seen.insert(stable_count) {
-                return None;
-            }
-            let all_ids: Vec<String> = namespace
-                .capabilities
-                .iter()
-                .map(|c| c.id.to_string())
-                .collect();
-            let stable = all_ids.iter().take(stable_count).cloned().collect();
-            let unstable: Vec<String> = all_ids.iter().skip(stable_count).cloned().collect();
-            Some(StabilityBreakpoint {
-                trust_level: TrustLevel::new(trust),
-                stable_capabilities: stable,
-                unstable_capabilities: unstable,
-            })
-        })
-        .collect();
-
-    StabilityReport {
+    walls.retain(|wall| seen.insert(wall.destabilized_class.to_string()));
+    Ok(StabilityReport {
         principal: principal_id.clone(),
-        phase_diagram,
+        phase_diagram: phase_diagram_breakpoints(&thresholds),
         walls,
-        total_capabilities,
-    }
+        total_capabilities: thresholds.len(),
+    })
 }
 
-/// Get the capabilities that remain stable at a given trust level.
+/// Each distinct held capability's `(id, threshold)`, in namespace (grant)
+/// order — one granted more than once is listed once, at its first
+/// occurrence.
 ///
-/// Returns the capability IDs (as strings) that are still stable
-/// when trust is degraded to the given level. Lower-codimension
-/// capabilities survive longer.
+/// # Errors
+///
+/// Returns the [`stability_threshold`] error for a class that does not fit
+/// the namespace's Grassmannian.
+fn namespace_thresholds(namespace: &Namespace) -> Result<Vec<(String, TrustLevel)>> {
+    let mut thresholds: Vec<(String, TrustLevel)> = Vec::new();
+    for cap in &namespace.capabilities {
+        let class = &cap.schubert_class;
+        let id = cap.id.to_string();
+        if thresholds.iter().any(|(seen, _)| *seen == id) {
+            continue;
+        }
+        let threshold = stability_threshold(class.grassmannian_dim, &class.partition)?;
+        thresholds.push((id, threshold));
+    }
+    Ok(thresholds)
+}
+
+/// Trust levels to evaluate: zero, then every distinct positive threshold.
+fn sample_points(thresholds: &[(String, TrustLevel)]) -> Vec<f64> {
+    let mut samples: Vec<f64> = vec![0.0];
+    samples.extend(
+        thresholds
+            .iter()
+            .map(|(_, t)| t.value())
+            .filter(|t| *t > 0.0),
+    );
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    samples.dedup();
+    samples
+}
+
+/// The stable count in force at a phase-diagram entry.
+///
+/// Entries are left-closed — in force from their trust level up to the
+/// next — so the opening entry at zero trust counts every zero-threshold
+/// capability (the limit just above zero), although nothing is stable at
+/// exactly [`TrustLevel::NONE`].
+fn stable_count_at_entry(thresholds: &[(String, TrustLevel)], trust: f64) -> usize {
+    thresholds
+        .iter()
+        .filter(|(_, t)| t.value() <= trust)
+        .count()
+}
+
+/// The phase-diagram breakpoints, ascending by trust.
+fn phase_diagram_breakpoints(thresholds: &[(String, TrustLevel)]) -> Vec<StabilityBreakpoint> {
+    let mut breakpoints = Vec::new();
+    let mut previous: Option<usize> = None;
+    for trust in sample_points(thresholds) {
+        let count = stable_count_at_entry(thresholds, trust);
+        if previous == Some(count) {
+            continue;
+        }
+        previous = Some(count);
+        breakpoints.push(StabilityBreakpoint {
+            trust_level: TrustLevel::new(trust),
+            stable_capabilities: thresholds
+                .iter()
+                .filter(|(_, t)| t.value() <= trust)
+                .map(|(id, _)| id.clone())
+                .collect(),
+            unstable_capabilities: thresholds
+                .iter()
+                .filter(|(_, t)| t.value() > trust)
+                .map(|(id, _)| id.clone())
+                .collect(),
+        });
+    }
+    breakpoints
+}
+
+/// Get the capabilities that are stable at a given trust level.
+///
+/// Returns the ids of the principal's capabilities whose
+/// [threshold](stability_threshold) is met at `trust`, in grant order.
+/// Higher-codimension capabilities turn on only at higher trust, so this
+/// set shrinks as trust is degraded; it is empty at exactly
+/// [`TrustLevel::NONE`].
 ///
 /// # Example
 ///
 /// ```
 /// # use schubert::{AccessController, Capability, CapabilityId, CapabilityKind, PrincipalId, stable_capabilities_at, TrustLevel};
-/// # let mut acl = AccessController::new(2, 4).unwrap();
-/// # acl.register_capability(Capability::new(CapabilityId::new("read").expect("valid id"), "", vec![1], CapabilityKind::ReadLike)).unwrap();
-/// # let p = acl.create_principal(PrincipalId::new("p").expect("valid id")).unwrap();
-/// # acl.grant(&p, "read").unwrap();
-/// let stable = stable_capabilities_at(&acl, &p, TrustLevel::new(0.5))?;
-/// println!("Stable at 0.5 trust: {stable:?}");
+/// # let mut acl = AccessController::new(2, 4)?;
+/// # acl.register_capability(Capability::new(CapabilityId::new("read")?, "", vec![1], CapabilityKind::ReadLike))?;
+/// # acl.register_capability(Capability::new(CapabilityId::new("sign")?, "", vec![2], CapabilityKind::WriteLike))?;
+/// # let p = acl.create_principal(PrincipalId::new("p")?)?;
+/// # acl.grant(&p, "read")?;
+/// # acl.grant(&p, "sign")?;
+/// // read has codimension 1 of 4 (threshold 0.25); sign has 2 of 4 (0.5).
+/// assert_eq!(stable_capabilities_at(&acl, &p, TrustLevel::new(0.3))?, ["read"]);
+/// assert_eq!(stable_capabilities_at(&acl, &p, TrustLevel::new(0.5))?, ["read", "sign"]);
+/// assert_eq!(stable_capabilities_at(&acl, &p, TrustLevel::NONE)?, Vec::<String>::new());
 /// # Ok::<(), schubert::SchubertError>(())
 /// ```
+///
+/// # Errors
+///
+/// Returns [`SchubertError::PrincipalNotFound`] if the principal does not
+/// exist, and the [`stability_threshold`] error for a held class that does
+/// not fit the Grassmannian.
 pub fn stable_capabilities_at(
     acl: &AccessController,
     principal_id: &PrincipalId,
@@ -219,15 +397,10 @@ pub fn stable_capabilities_at(
         .principal(principal_id)
         .ok_or_else(|| SchubertError::PrincipalNotFound(principal_id.to_string()))?;
 
-    let condition = StabilityCondition::standard(acl.grassmannian(), trust.value());
-    let count = condition.stable_count(&principal.namespace);
-
-    Ok(principal
-        .namespace
-        .capabilities
-        .iter()
-        .take(count)
-        .map(|c| c.id.to_string())
+    Ok(namespace_thresholds(&principal.namespace)?
+        .into_iter()
+        .filter(|(_, threshold)| is_stable_at(trust, *threshold))
+        .map(|(id, _)| id)
         .collect())
 }
 
@@ -250,10 +423,12 @@ pub struct InterfaceCapabilities {
 ///
 /// > Is the composed phase diagram `P_C` determined by `P_A` and `P_B`?
 ///
-/// Where the relation holds (`is_additive`), composition is *predictable*.
-/// Where it fails, the composed system exhibits **emergence**: stable-capability
-/// counts not derivable from the constituents — the wall-crossing analogue of a
-/// BPS bound state whose spectrum is not the union of its parts.
+/// Under per-capability stability the relation is a theorem —
+/// inclusion–exclusion over the retained constituents — so `is_additive`
+/// guards the engine against implementation drift. Emergence is a claim
+/// about an interaction-aware law: the wall-crossing analogue of a BPS
+/// bound state whose spectrum is not the union of its parts, tested with
+/// [`AdditiveDecomposition::deviating_against`].
 ///
 /// The composed principal `C` is synthesized from the *retained* capabilities
 /// (each principal's non-interface capabilities); the access controller is not
@@ -306,11 +481,18 @@ pub struct ComposedStabilityReport {
     pub phase_diagram_b: StabilityReport,
     /// Phase diagram of the composed principal `C = A ∘_S B`.
     pub phase_diagram_composed: StabilityReport,
-    /// `true` iff `P_C` equals the additive prediction from the constituents'
-    /// retained capabilities (the KS-type relation holds; no emergence detected).
+    /// `true` iff `P_C` equals the additive prediction
+    /// `retained_A + retained_B − shared` at every breakpoint (see
+    /// [`AdditiveDecomposition`]).
+    ///
+    /// Stability is per-capability, so by inclusion–exclusion this is a
+    /// theorem: the flag guards the engine against implementation drift.
+    /// A `false` reading here is a defect to report, not emergence;
+    /// emergence is a claim about an interaction-aware law, tested with
+    /// [`AdditiveDecomposition::deviating_against`].
     pub is_additive: bool,
     /// Distinct trust levels at which `P_C` deviates from the additive
-    /// prediction. Empty iff `is_additive`. These are the emergence signatures.
+    /// prediction. Empty iff `is_additive`.
     pub non_additive_breakpoints: Vec<TrustLevel>,
 }
 
@@ -325,73 +507,15 @@ pub fn analyze_composed_stability(
     principal_b: &PrincipalId,
     input_cap: &str,
 ) -> Result<ComposedStabilityReport> {
-    let composition =
-        crate::composition::compose(acl, principal_a, output_cap, principal_b, input_cap)?;
+    let decomposition = decompose(acl, principal_a, output_cap, principal_b, input_cap)?;
     let report_a = analyze_stability(acl, principal_a)?;
     let report_b = analyze_stability(acl, principal_b)?;
 
-    let a = acl
-        .principal(principal_a)
-        .ok_or_else(|| SchubertError::PrincipalNotFound(principal_a.to_string()))?;
-    let b = acl
-        .principal(principal_b)
-        .ok_or_else(|| SchubertError::PrincipalNotFound(principal_b.to_string()))?;
+    let (composed_ns, _, _) =
+        composition_namespaces(acl, principal_a, principal_b, output_cap, input_cap)?;
 
-    // C = (A minus its output capability) ∪ (B minus its input capability).
-    let a_retained = retained_namespace(&a.namespace, output_cap);
-    let b_retained = retained_namespace(&b.namespace, input_cap);
-    let composed_ns = merge_namespaces(&a_retained, &b_retained)?;
-
-    let grassmannian = acl.grassmannian();
-    let engine = WallCrossingEngine::new(grassmannian);
-    let walls_c = engine.compute_walls(&composed_ns);
-    let diagram_c = engine.phase_diagram(&composed_ns);
-
-    // KS-type additivity test: at each sampled trust level, does the composed
-    // stable-count equal the sum of the retained constituents' stable-counts?
-    //
-    // Overlapping capabilities are held ONCE by C (union semantics), so the
-    // additive baseline must deduplicate: predict over the union of retained
-    // capability ids, counting each once. Without this, a capability held by
-    // both constituents (A's output is B's input; distinct shared caps) would
-    // be double-counted and every overlapping composition would falsely read
-    // as 'emergent'.
-    let retained_union: std::collections::BTreeSet<String> = a_retained
-        .capabilities
-        .iter()
-        .map(|c| c.id.to_string())
-        .chain(b_retained.capabilities.iter().map(|c| c.id.to_string()))
-        .collect();
-    let union_ns = merge_namespaces(&a_retained, &b_retained)?;
-    debug_assert_eq!(union_ns.capabilities.len(), retained_union.len());
-
-    let mut deviating: Vec<f64> = diagram_c
-        .iter()
-        .filter(|(trust, composed_count)| {
-            let cond = StabilityCondition::standard(grassmannian, *trust);
-            let predicted = cond.stable_count(&union_ns);
-            predicted != *composed_count
-        })
-        .map(|(trust, _)| *trust)
-        .collect();
-    deviating.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
-    deviating.dedup();
-    let non_additive_breakpoints: Vec<TrustLevel> =
-        deviating.into_iter().map(TrustLevel::new).collect();
-    let is_additive = non_additive_breakpoints.is_empty();
-
-    let composed_id = PrincipalId::new(format!(
-        "composed({} ∘ {})",
-        principal_a.as_str(),
-        principal_b.as_str()
-    ))?;
-    let phase_diagram_composed = build_stability_report(
-        &composed_id,
-        &composed_ns,
-        composed_ns.capabilities.len(),
-        walls_c,
-        diagram_c,
-    );
+    let composed_id = composed_principal_id(principal_a, principal_b)?;
+    let phase_diagram_composed = build_stability_report(&composed_id, &composed_ns)?;
 
     Ok(ComposedStabilityReport {
         principal_a: principal_a.clone(),
@@ -400,20 +524,305 @@ pub fn analyze_composed_stability(
             output: output_cap.to_string(),
             input: input_cap.to_string(),
         },
-        composition_multiplicity: composition.multiplicity,
+        composition_multiplicity: decomposition.composition_multiplicity,
         phase_diagram_a: report_a,
         phase_diagram_b: report_b,
         phase_diagram_composed,
-        is_additive,
-        non_additive_breakpoints,
+        is_additive: decomposition.deviating.is_empty(),
+        non_additive_breakpoints: decomposition.deviating,
     })
 }
 
-/// Clone a namespace with one capability removed (the retained view).
+/// The additive decomposition of a composed phase diagram (Roadmap #17).
+///
+/// For `C = A ∘_S B` with retained views `A′ = A \ {output}` and
+/// `B′ = B \ {input}`, stability is per-capability, so the composed count
+/// is fixed by inclusion–exclusion:
+///
+/// ```text
+/// P_C(t) = P_A′(t) + P_B′(t) − P_shared(t),   shared = A′ ∩ B′
+/// ```
+///
+/// `predicted` is that formula evaluated from the *constituents*; `composed`
+/// is measured on the composed namespace; `deviating` lists where they
+/// disagree. Under per-capability stability the identity is a theorem, so
+/// `deviating` is empty by right — a non-empty list is an implementation
+/// defect, not emergence. A genuine emergence claim needs an
+/// interaction-aware law; test any candidate with
+/// [`deviating_against`](Self::deviating_against).
+///
+/// Parallel vectors: element `i` of every count vector is the value at
+/// `trust_levels[i]`, under the phase-diagram convention (each entry in
+/// force from its trust level up to the next; the opening entry at `0.0`
+/// is the limit just above zero).
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AdditiveDecomposition {
+    /// Pushforward degree of the composition (from
+    /// [`compose`](crate::composition::compose)).
+    pub composition_multiplicity: u64,
+    /// Trust levels evaluated, ascending: zero plus the distinct positive
+    /// thresholds from both retained sides and the composed side.
+    pub trust_levels: Vec<TrustLevel>,
+    /// Stable count of `A′` at each trust level.
+    pub retained_a: Vec<usize>,
+    /// Stable count of `B′` at each trust level.
+    pub retained_b: Vec<usize>,
+    /// Stable count of `A′ ∩ B′` at each trust level.
+    pub shared: Vec<usize>,
+    /// `retained_a + retained_b − shared` at each trust level.
+    pub predicted: Vec<usize>,
+    /// Stable count measured on the composed namespace at each trust level.
+    pub composed: Vec<usize>,
+    /// Trust levels where `predicted ≠ composed`. Empty iff additive.
+    pub deviating: Vec<TrustLevel>,
+}
+
+impl AdditiveDecomposition {
+    /// Trust levels where a candidate law disagrees with the measured
+    /// composed count.
+    ///
+    /// `law[i]` is the predicted stable count at `self.trust_levels[i]`.
+    /// This is the falsifiable core of the instrument: supply the additive
+    /// vector (`self.predicted`) and no trust level deviates; supply any
+    /// other law and its failures are named.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchubertError::InvalidStabilityLaw`] unless `law` — and
+    /// the public `self.composed` — have exactly one entry per trust level.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use schubert::stability::decompose_composed_stability;
+    /// use schubert::{AccessController, Capability, CapabilityId, CapabilityKind, PrincipalId, TrustLevel};
+    ///
+    /// # fn main() -> schubert::Result<()> {
+    /// let mut acl = AccessController::new(2, 4)?;
+    /// for (id, partition) in [("handoff", vec![1]), ("audit", vec![2]), ("sign", vec![1, 1])] {
+    ///     acl.register_capability(Capability::new(
+    ///         CapabilityId::new(id)?, id, partition, CapabilityKind::ReadLike))?;
+    /// }
+    /// let alice = acl.create_principal(PrincipalId::new("alice")?)?;
+    /// let bob = acl.create_principal(PrincipalId::new("bob")?)?;
+    /// for cap in ["handoff", "audit"] { acl.grant(&alice, cap)?; }
+    /// for cap in ["handoff", "audit", "sign"] { acl.grant(&bob, cap)?; }
+    ///
+    /// let d = decompose_composed_stability(&acl, &alice, "handoff", &bob, "handoff")?;
+    /// // The additive law itself never deviates …
+    /// assert!(d.deviating_against(&d.predicted)?.is_empty());
+    /// // … but a law that forgets the shared capability does.
+    /// let naive: Vec<usize> = d.retained_a.iter().zip(&d.retained_b).map(|(a, b)| a + b).collect();
+    /// assert_eq!(d.deviating_against(&naive)?, vec![TrustLevel::new(0.5)]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn deviating_against(&self, law: &[usize]) -> Result<Vec<TrustLevel>> {
+        let expected = self.trust_levels.len();
+        // The measured side is public data: it can be malformed too, and a
+        // short `composed` would silently truncate the comparison.
+        let got = if law.len() != expected {
+            law.len()
+        } else {
+            self.composed.len()
+        };
+        if got != expected {
+            return Err(SchubertError::InvalidStabilityLaw { expected, got });
+        }
+        Ok(self
+            .trust_levels
+            .iter()
+            .zip(law.iter().zip(&self.composed))
+            .filter(|(_, (predicted, composed))| predicted != composed)
+            .map(|(trust, _)| *trust)
+            .collect())
+    }
+}
+
+/// Decompose a composition's phase diagram against the additive law.
+///
+/// Same inputs as [`analyze_composed_stability`]; returns the
+/// per-trust-level arithmetic behind its `is_additive` verdict as an
+/// [`AdditiveDecomposition`], so the prediction can be inspected and rival
+/// laws tested with
+/// [`deviating_against`](AdditiveDecomposition::deviating_against).
+///
+/// # Errors
+///
+/// Returns the same errors as [`analyze_composed_stability`].
+pub fn decompose_composed_stability(
+    acl: &AccessController,
+    principal_a: &PrincipalId,
+    output_cap: &str,
+    principal_b: &PrincipalId,
+    input_cap: &str,
+) -> Result<AdditiveDecomposition> {
+    decompose(acl, principal_a, output_cap, principal_b, input_cap)
+}
+
+/// The arithmetic behind [`analyze_composed_stability`].
+fn decompose(
+    acl: &AccessController,
+    principal_a: &PrincipalId,
+    output_cap: &str,
+    principal_b: &PrincipalId,
+    input_cap: &str,
+) -> Result<AdditiveDecomposition> {
+    // Resolve both principals first, so an unknown one is reported as such
+    // even if the other holds an invalid class; then validate both ORIGINAL
+    // namespaces before anything touches the raw engine — `compose` reaches
+    // amari arithmetic, and the retained views never see an invalid
+    // interface class.
+    let namespace_a = principal_namespace(acl, principal_a)?;
+    let namespace_b = principal_namespace(acl, principal_b)?;
+    validate_namespace(namespace_a)?;
+    validate_namespace(namespace_b)?;
+    let composition =
+        crate::composition::compose(acl, principal_a, output_cap, principal_b, input_cap)?;
+    let (composed_ns, a_retained, b_retained) =
+        composition_namespaces(acl, principal_a, principal_b, output_cap, input_cap)?;
+
+    let a_thresholds = namespace_thresholds(&a_retained)?;
+    let b_thresholds = namespace_thresholds(&b_retained)?;
+    let composed_thresholds = namespace_thresholds(&composed_ns)?;
+    // shared = A′ ∩ B′, by capability id.
+    let shared_thresholds: Vec<(String, TrustLevel)> = a_thresholds
+        .iter()
+        .filter(|(id, _)| b_thresholds.iter().any(|(other, _)| other == id))
+        .cloned()
+        .collect();
+
+    let samples = composition_grid(&a_thresholds, &b_thresholds, &composed_thresholds);
+    let trust_levels: Vec<TrustLevel> = samples.iter().map(|t| TrustLevel::new(*t)).collect();
+    let retained_a: Vec<usize> = samples
+        .iter()
+        .map(|t| stable_count_at_entry(&a_thresholds, *t))
+        .collect();
+    let retained_b: Vec<usize> = samples
+        .iter()
+        .map(|t| stable_count_at_entry(&b_thresholds, *t))
+        .collect();
+    let shared: Vec<usize> = samples
+        .iter()
+        .map(|t| stable_count_at_entry(&shared_thresholds, *t))
+        .collect();
+    let composed: Vec<usize> = samples
+        .iter()
+        .map(|t| stable_count_at_entry(&composed_thresholds, *t))
+        .collect();
+    assemble_decomposition(
+        composition.multiplicity,
+        trust_levels,
+        retained_a,
+        retained_b,
+        shared,
+        composed,
+    )
+}
+
+/// Trust levels to compare on: zero plus every distinct positive threshold
+/// from both retained sides and the composed side. The grid belongs to no
+/// single side, so a side that lost a capability cannot hide the difference.
+fn composition_grid(
+    retained_a: &[(String, TrustLevel)],
+    retained_b: &[(String, TrustLevel)],
+    composed: &[(String, TrustLevel)],
+) -> Vec<f64> {
+    let grid: Vec<(String, TrustLevel)> = retained_a
+        .iter()
+        .chain(retained_b)
+        .chain(composed)
+        .cloned()
+        .collect();
+    sample_points(&grid)
+}
+
+/// Put the measured and the predicted sides together: the additive law
+/// `retained_a + retained_b − shared`, and where it disagrees with
+/// `composed`. Pure, so a unit test can feed it an independently wrong
+/// measurement.
+fn assemble_decomposition(
+    composition_multiplicity: u64,
+    trust_levels: Vec<TrustLevel>,
+    retained_a: Vec<usize>,
+    retained_b: Vec<usize>,
+    shared: Vec<usize>,
+    composed: Vec<usize>,
+) -> Result<AdditiveDecomposition> {
+    // Inclusion–exclusion. `shared` counts a subset of each retained side
+    // (distinct ids), so the subtraction never underflows.
+    let predicted: Vec<usize> = retained_a
+        .iter()
+        .zip(retained_b.iter().zip(&shared))
+        .map(|(a, (b, s))| a + b - s)
+        .collect();
+    let unfinished = AdditiveDecomposition {
+        composition_multiplicity,
+        trust_levels,
+        retained_a,
+        retained_b,
+        shared,
+        predicted,
+        composed,
+        deviating: Vec::new(),
+    };
+    let deviating = unfinished.deviating_against(&unfinished.predicted)?;
+    Ok(AdditiveDecomposition {
+        deviating,
+        ..unfinished
+    })
+}
+
+/// The three namespaces behind a composition: `(C, A′, B′)`, where
+/// `C = (A minus its output capability) ∪ (B minus its input capability)`.
+fn composition_namespaces(
+    acl: &AccessController,
+    principal_a: &PrincipalId,
+    principal_b: &PrincipalId,
+    output_cap: &str,
+    input_cap: &str,
+) -> Result<(Namespace, Namespace, Namespace)> {
+    let a_retained = retained_namespace(principal_namespace(acl, principal_a)?, output_cap);
+    let b_retained = retained_namespace(principal_namespace(acl, principal_b)?, input_cap);
+    let composed = merge_namespaces(&a_retained, &b_retained)?;
+    Ok((composed, a_retained, b_retained))
+}
+
+/// Look up a principal's namespace.
+fn principal_namespace<'a>(
+    acl: &'a AccessController,
+    principal_id: &PrincipalId,
+) -> Result<&'a Namespace> {
+    acl.principal(principal_id)
+        .map(|principal| &principal.namespace)
+        .ok_or_else(|| SchubertError::PrincipalNotFound(principal_id.to_string()))
+}
+
+/// Every held class of a namespace must fit its Grassmannian.
+fn validate_namespace(namespace: &Namespace) -> Result<()> {
+    namespace_thresholds(namespace).map(|_| ())
+}
+
+/// The synthesized principal standing for `A ∘ B`.
+fn composed_principal_id(
+    principal_a: &PrincipalId,
+    principal_b: &PrincipalId,
+) -> Result<PrincipalId> {
+    PrincipalId::new(format!(
+        "composed({} ∘ {})",
+        principal_a.as_str(),
+        principal_b.as_str()
+    ))
+}
+
+/// Clone a namespace with every copy of `remove_cap` removed (the retained
+/// view). `Namespace::revoke` removes a single entry, which would leave a
+/// duplicate grant behind.
 fn retained_namespace(namespace: &Namespace, remove_cap: &str) -> Namespace {
     let mut ns = namespace.clone();
-    let cid = CapabilityId::new(remove_cap);
-    let _ = ns.revoke(&cid);
+    ns.capabilities
+        .retain(|cap| cap.id.to_string() != remove_cap);
     ns
 }
 
@@ -563,5 +972,113 @@ mod tests {
         // The deduplicated baseline matches exactly: no false emergence.
         assert!(report.is_additive, "overlap must not read as emergence");
         assert!(report.non_additive_breakpoints.is_empty());
+    }
+
+    #[test]
+    fn threshold_is_the_codimension_fraction() {
+        let g = (2, 4);
+        assert_eq!(stability_threshold(g, &[]).unwrap().value(), 0.0);
+        assert_eq!(stability_threshold(g, &[1]).unwrap().value(), 0.25);
+        assert_eq!(stability_threshold(g, &[2]).unwrap().value(), 0.5);
+        assert_eq!(stability_threshold(g, &[1, 1]).unwrap().value(), 0.5);
+        assert_eq!(stability_threshold(g, &[2, 1]).unwrap().value(), 0.75);
+        assert_eq!(stability_threshold(g, &[2, 2]).unwrap().value(), 1.0);
+        assert!(stability_threshold((0, 4), &[1]).is_err());
+        assert!(stability_threshold((2, 2), &[1]).is_err());
+        assert!(stability_threshold(g, &[3]).is_err());
+        assert!(stability_threshold(g, &[1, 2]).is_err());
+    }
+
+    #[test]
+    fn stability_is_inclusive_at_the_threshold_and_absent_at_zero_trust() {
+        let sign = stability_threshold((2, 4), &[1, 1]).unwrap();
+        assert!(!is_stable_at(TrustLevel::NONE, sign));
+        assert!(!is_stable_at(TrustLevel::new(0.5 - 1e-9), sign));
+        assert!(is_stable_at(TrustLevel::new(0.5), sign));
+        assert!(is_stable_at(TrustLevel::FULL, sign));
+
+        // The identity class is stable at every positive trust, never at zero.
+        let identity = stability_threshold((2, 4), &[]).unwrap();
+        assert!(!is_stable_at(TrustLevel::NONE, identity));
+        assert!(is_stable_at(TrustLevel::new(1e-9), identity));
+
+        // The point class is stable exactly at full trust.
+        let point = stability_threshold((2, 4), &[2, 2]).unwrap();
+        assert!(!is_stable_at(TrustLevel::new(1.0 - 1e-9), point));
+        assert!(is_stable_at(TrustLevel::FULL, point));
+    }
+
+    #[test]
+    fn diagram_opens_at_zero_and_labels_follow_the_class() {
+        let mut acl = seeded_acl();
+        let alice = acl
+            .create_principal(PrincipalId::new("alice").expect("valid id"))
+            .unwrap();
+        // Granted OUT of threshold order: audit and sign (1/2) before
+        // handoff (1/4). Labels must follow thresholds, not grant order.
+        acl.grant(&alice, "audit").unwrap();
+        acl.grant(&alice, "sign").unwrap();
+        acl.grant(&alice, "handoff").unwrap();
+
+        let report = analyze_stability(&acl, &alice).unwrap();
+        let trust: Vec<f64> = report
+            .phase_diagram
+            .iter()
+            .map(|bp| bp.trust_level.value())
+            .collect();
+        assert_eq!(trust, vec![0.0, 0.25, 0.5]);
+        assert_eq!(
+            report.phase_diagram[0].stable_capabilities,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            report.phase_diagram[1].stable_capabilities,
+            vec!["handoff".to_string()]
+        );
+        assert_eq!(
+            report.phase_diagram[2].stable_capabilities,
+            vec![
+                "audit".to_string(),
+                "sign".to_string(),
+                "handoff".to_string()
+            ]
+        );
+        assert_eq!(
+            report.phase_diagram[2].unstable_capabilities,
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn grid_is_the_union_of_every_side() {
+        // Each side holds a threshold no other side has.
+        let a = [("deep".to_string(), TrustLevel::new(0.75))];
+        let b = [("audit".to_string(), TrustLevel::new(0.5))];
+        let composed = [("read".to_string(), TrustLevel::new(0.25))];
+        assert_eq!(
+            composition_grid(&a, &b, &composed),
+            vec![0.0, 0.25, 0.5, 0.75]
+        );
+    }
+
+    #[test]
+    fn assembler_reports_an_independently_wrong_measurement() {
+        // A′ = {audit, sign} (both 1/2), B′ = {sign, deep} (1/2, 3/4),
+        // shared = {sign} — and a measured composed diagram that lost `deep`.
+        let d = assemble_decomposition(
+            1,
+            vec![0.0, 0.5, 0.75]
+                .into_iter()
+                .map(TrustLevel::new)
+                .collect(),
+            vec![0, 2, 2],
+            vec![0, 1, 2],
+            vec![0, 1, 1],
+            vec![0, 2, 2],
+        )
+        .unwrap();
+        assert_eq!(d.predicted, vec![0, 2, 3]);
+        assert_eq!(d.composed, vec![0, 2, 2]);
+        assert_eq!(d.deviating, vec![TrustLevel::new(0.75)]);
     }
 }

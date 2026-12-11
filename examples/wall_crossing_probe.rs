@@ -1,33 +1,29 @@
 // Copyright (C) 2026 Industrial Algebra
 // SPDX-License-Identifier: Apache-2.0
 
-//! Wall-crossing composition probe (Roadmap #17, Workstream C of the v0.5.0
-//! sprint plan).
+//! Wall-crossing composition probe (Roadmap #17).
 //!
 //! Runs `analyze_composed_stability` over a family of operadic compositions
 //! and reports, for each, whether the composed phase diagram `P_C` is the
-//! additive combination of the constituents' retained capabilities — the
-//! empirical form of the Kontsevich–Soibelman-type question:
+//! additive combination of the constituents' retained capabilities:
 //!
 //! > Is `P_C` determined by `P_A` and `P_B`?
 //!
-//! Where `is_additive` holds, composition is *predictable*. Where it fails,
-//! the deviating trust levels (`non_additive_breakpoints`) are emergence
-//! signatures — the wall-crossing analogue of a BPS bound state whose spectrum
-//! is not the union of its parts.
-//!
-//! This is the honest empirical instrument: it does not assume the answer,
-//! it measures it. Under the current `WallCrossingEngine` the expected
-//! outcome is additive behavior (walls are per-capability), and the probe
-//! confirms exactly that — establishing the baseline against which any
-//! future interaction-aware engine must be judged.
+//! Under per-capability stability it is — by inclusion–exclusion,
+//! `P_C = P_A′ + P_B′ − P_shared`, a theorem rather than a measurement. The
+//! probe checks that identity case by case (the decomposition behind each
+//! verdict is printed) instead of assuming it. Where `is_additive` fails,
+//! the deviating trust levels (`non_additive_breakpoints`) name an
+//! implementation defect; genuine emergence is a claim about an
+//! interaction-aware law and is tested with
+//! `AdditiveDecomposition::deviating_against`.
 //!
 //! Run:
 //! ```text
 //! cargo run --example wall_crossing_probe
 //! ```
 
-use schubert::stability::analyze_composed_stability;
+use schubert::stability::{analyze_composed_stability, decompose_composed_stability};
 use schubert::{AccessController, Capability, CapabilityId, CapabilityKind, PrincipalId};
 
 /// A composition case: two principals, a shared interface, and a label.
@@ -39,7 +35,7 @@ struct Case<'a> {
 }
 
 fn main() -> schubert::Result<()> {
-    // Capability ladder on Gr(2,4): distinct codimensions => distinct walls.
+    // Capability ladder on Gr(2,4): distinct codimensions => distinct thresholds.
     let caps: [(String, Vec<usize>, CapabilityKind); 4] = [
         ("read".into(), vec![1], CapabilityKind::ReadLike),
         ("write".into(), vec![2], CapabilityKind::WriteLike),
@@ -79,21 +75,21 @@ fn main() -> schubert::Result<()> {
     println!("Wall-crossing composition probe — Roadmap #17 (Gr(2,4))");
     println!("{}", "=".repeat(64));
 
-    let mut any_emergent = false;
+    let mut any_deviating = false;
     for (i, case) in cases.iter().enumerate() {
         // Gr(2,4) — the standard policy space; fresh per case.
         let mut acl = AccessController::new(2, 4)?;
         for (id, partition, kind) in &caps {
             acl.register_capability(Capability::new(
-                CapabilityId::new(id.clone()).expect("valid id"),
+                CapabilityId::new(id.clone())?,
                 id.clone(),
                 partition.clone(),
                 *kind,
             ))?;
         }
 
-        let pa = acl.create_principal(PrincipalId::new("probe-a").expect("valid id"))?;
-        let pb = acl.create_principal(PrincipalId::new("probe-b").expect("valid id"))?;
+        let pa = acl.create_principal(PrincipalId::new("probe-a")?)?;
+        let pb = acl.create_principal(PrincipalId::new("probe-b")?)?;
 
         // A holds the interface (as output) plus its retained set; B holds
         // the interface (as input) plus its retained set.
@@ -117,12 +113,14 @@ fn main() -> schubert::Result<()> {
         }
 
         let report = analyze_composed_stability(&acl, &pa, case.interface, &pb, case.interface)?;
+        let decomposition =
+            decompose_composed_stability(&acl, &pa, case.interface, &pb, case.interface)?;
 
         let verdict = if report.is_additive {
-            "ADDITIVE (P_C = P_A + P_B)"
+            "ADDITIVE (P_C = P_A' + P_B' - P_shared)"
         } else {
-            any_emergent = true;
-            "NON-ADDITIVE (emergence!)"
+            any_deviating = true;
+            "NON-ADDITIVE (implementation defect — see breakpoints)"
         };
         println!(
             "\n[{}] {}\n  multiplicity: {} | composed caps: {} | {}",
@@ -132,20 +130,34 @@ fn main() -> schubert::Result<()> {
             report.phase_diagram_composed.total_capabilities,
             verdict,
         );
+        let trust: Vec<f64> = decomposition
+            .trust_levels
+            .iter()
+            .map(|t| t.value())
+            .collect();
+        println!(
+            "  trust {:?} | A' {:?} + B' {:?} - shared {:?} = predicted {:?} | composed {:?}",
+            trust,
+            decomposition.retained_a,
+            decomposition.retained_b,
+            decomposition.shared,
+            decomposition.predicted,
+            decomposition.composed,
+        );
         for bp in &report.non_additive_breakpoints {
-            println!("    emergence at trust level {:.3}", bp.value());
+            println!("    deviates at trust level {:.3}", bp.value());
         }
     }
 
     println!("\n{}", "-".repeat(64));
-    if any_emergent {
-        println!("RESULT: non-additivity detected — the composed diagrams are");
-        println!("NOT determined by the constituents. Report the breakpoints above.");
+    if any_deviating {
+        println!("RESULT: non-additivity detected — under per-capability stability");
+        println!("this is an implementation defect. Report the breakpoints above.");
     } else {
-        println!("RESULT: all compositions additive — under the current");
-        println!("WallCrossingEngine, P_C is determined by P_A and P_B (walls are");
-        println!("per-capability). This is the baseline; an interaction-aware");
-        println!("engine would show deviations here.");
+        println!("RESULT: all compositions additive — under per-capability stability");
+        println!("this is inclusion–exclusion (a theorem), checked here from the");
+        println!("constituents rather than assumed. Emergence would need an");
+        println!("interaction-aware law; test one with deviating_against().");
     }
 
     Ok(())

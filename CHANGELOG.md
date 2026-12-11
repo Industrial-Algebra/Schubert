@@ -1,5 +1,59 @@
 # Changelog
 
+## [0.6.0] — Unreleased
+
+### Fixed
+
+- **#17 instrument repair** — the wall-crossing instrument could not measure
+  what it claimed. Three stacked defects, each now regression-pinned in
+  `tests/stability_instrument_regression.rs`:
+  - **The additivity verdict was a self-comparison.**
+    `analyze_composed_stability` predicted with the stable count of the
+    *composed* namespace, so `is_additive` was `true` by construction and
+    `non_additive_breakpoints` could never populate. The prediction is now
+    built from the constituents — `P_A′ + P_B′ − P_shared` — and checked
+    against the composed diagram.
+  - **Phase diagrams were flat in trust.** The phase-window condition kept
+    every positive-dimension class stable at every positive trust. Counts now
+    follow **threshold semantics**: a capability is stable at positive trust
+    from `|λ| / (k·(n−k))` upward (inclusive).
+  - **Stability labels followed grant order.** `StabilityBreakpoint` labels
+    and `stable_capabilities_at` returned the first *N* granted capabilities,
+    where *N* was the stable count — also in
+    `AccessController::stability_batch`, which carried its own copy. They now
+    report the capabilities whose threshold is met.
+- **Stability reports counted a capability once per grant.**
+  `AccessController::grant` accepts the same capability twice; reports now
+  count a capability once, and the retained view of a composition drops
+  every copy of the consumed interface capability (`Namespace::revoke`
+  removes only one).
+- **Stability analysis panicked on an out-of-box class.** Registration
+  accepts a class such as `[2, 2, 1]` on `Gr(2,4)` (more than `k` parts);
+  stability analysis then underflowed inside the engine. Every analysis
+  path — single, composed, batch — now returns `InvalidPartition`. The
+  registry itself still accepts such a class — a separate fix.
+
+### Changed
+
+- Phase diagrams that were a single plateau are now staircases, and the
+  opening entry sits at trust `0.0` (the limit just above zero). The point
+  class is stable exactly at full trust; nothing is stable at exactly zero
+  trust. `StabilityReport.walls` remains the raw amari engine view (walls at
+  `codim/dim`), a different unit from the diagram's thresholds.
+
+### Added
+
+- `stability_threshold(grassmannian, partition)` and
+  `is_stable_at(trust, threshold)` — the threshold semantics as public, pure
+  functions.
+- `decompose_composed_stability` → `AdditiveDecomposition`: the
+  per-trust-level arithmetic behind `is_additive`, with
+  `deviating_against(law)` to test any candidate stability law against the
+  measured composed diagram (new `SchubertError::InvalidStabilityLaw` for a
+  mis-shaped law or measured vector). `SchubertError` is not `#[non_exhaustive]` and gains a
+  variant: a downstream exhaustive `match` needs the new arm — the compiler
+  points at it, by design.
+
 ## [0.5.0] — 2026-08-20
 
 ### Added

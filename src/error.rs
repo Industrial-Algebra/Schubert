@@ -158,6 +158,19 @@ pub enum SchubertError {
         /// Maximum token capacity.
         capacity: f64,
     },
+
+    /// A stability vector has the wrong shape.
+    ///
+    /// [`AdditiveDecomposition::deviating_against`](crate::AdditiveDecomposition::deviating_against)
+    /// needs exactly one count per trust level — from the supplied law and
+    /// from the decomposition's own measured counts alike.
+    #[error("stability vectors need {expected} entries, one per trust level; found {got}")]
+    InvalidStabilityLaw {
+        /// Number of trust levels in the decomposition.
+        expected: usize,
+        /// Entries in the offending vector.
+        got: usize,
+    },
 }
 
 /// Result type alias for Schubert operations.

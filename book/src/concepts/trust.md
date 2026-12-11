@@ -30,14 +30,15 @@ use schubert::analyze_stability;
 
 let report = analyze_stability(&acl, &principal)?;
 
-// report.phase_diagram — breakpoints where stability changes
-// report.walls — individual stability walls per capability
-// report.most_sensitive — which capability degrades first
+// report.phase_diagram — breakpoints where stability changes (ascending trust)
+// stable_capabilities_at(&acl, &principal, trust)? — the ids still stable at `trust`
+// report.walls — the raw amari engine walls (a different unit: codim/dim)
 ```
 
-A **phase diagram** shows how many configurations are available at each trust level.
-As trust drops, capabilities cross stability walls — higher-codimension (AdminLike)
-capabilities cross first.
+A **phase diagram** shows how many capabilities are stable at each trust level.
+A capability is stable at any positive trust from its threshold
+`|λ| / (k · (n − k))` upward, so as trust drops, higher-codimension
+capabilities become unstable first.
 
 ## Trust Sensitivity by Kind
 
