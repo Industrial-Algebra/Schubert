@@ -768,8 +768,8 @@ fn check(composition: &Composition) {
         "{what}: consumed output"
     );
     assert_eq!(report.interface.input, *b_input, "{what}: consumed input");
-    // B's input is the class `[1]` in every family: the composition has
-    // degree 1.
+    // Every composition in these families has degree 1. The `compose` unit
+    // tests pin that for `[1]` with `[1]` and for `[2]` with `[1, 1]`.
     assert_eq!(report.composition_multiplicity, 1, "{what}: multiplicity");
     assert_eq!(
         d.composition_multiplicity, 1,
@@ -807,7 +807,9 @@ fn check(composition: &Composition) {
     // answers a point query, where nothing is stable at exactly zero — the
     // opening row at `0.0` is the limit just above zero, not that query.
     // It is asked at every row and at the floats adjacent to every positive
-    // row: a capability turns on at its threshold, not one ULP sooner.
+    // row: a capability turns on at its threshold, not one ULP sooner. The
+    // trust is passed raw, through the public tuple field, so the float
+    // above `FULL` reaches the comparison instead of being clamped to it.
     for (principal, grants) in [(&alice, a), (&bob, b)] {
         let stable_at = |trust: f64| -> Vec<String> {
             grants
@@ -826,7 +828,7 @@ fn check(composition: &Composition) {
         }
         for trust in queries {
             assert_eq!(
-                stable_capabilities_at(&acl, principal, TrustLevel::new(trust)).unwrap(),
+                stable_capabilities_at(&acl, principal, TrustLevel(trust)).unwrap(),
                 stable_at(trust),
                 "{what}: stable at {trust}"
             );
@@ -903,6 +905,37 @@ fn check(composition: &Composition) {
     );
 }
 
+/// Two bits per class of a pool — held by A, held by B — least significant
+/// class first.
+fn held_by(code: usize, len: usize) -> (Vec<bool>, Vec<bool>) {
+    let mut by_a = Vec::with_capacity(len);
+    let mut by_b = Vec::with_capacity(len);
+    for i in 0..len {
+        by_a.push((code >> (2 * i)) & 1 == 1);
+        by_b.push((code >> (2 * i)) & 2 == 2);
+    }
+    (by_a, by_b)
+}
+
+/// `lead`, then the held classes of `pool` — in pool order, or reversed.
+/// Grant order is whatever this says, not threshold order and not the same
+/// for both sides: a report must keep the order it was given.
+fn grants(
+    lead: &[&'static str],
+    pool: &[Class],
+    held: &[bool],
+    forward: bool,
+) -> Vec<&'static str> {
+    let mut grants = lead.to_vec();
+    let order: Vec<usize> = if forward {
+        (0..pool.len()).collect()
+    } else {
+        (0..pool.len()).rev().collect()
+    };
+    grants.extend(order.into_iter().filter(|i| held[*i]).map(|i| pool[i].id));
+    grants
+}
+
 /// The classes the same-interface family is built from, on Gr(2,5). Both
 /// sides consume `hand`; each of these six is then retained by A only, by B
 /// only, by both, or by neither. Thresholds 0, 1/6, 2/6 (twice), 3/6 and
@@ -928,24 +961,13 @@ fn every_composition_of_a_family_matches_an_independent_oracle() {
     classes.extend(FAMILY.iter().copied());
 
     for assignment in 0..4usize.pow(FAMILY.len() as u32) {
-        // Two bits per class: held by A, held by B.
-        let mut code = assignment;
-        let (mut a, mut b) = (vec!["hand"], vec!["hand"]);
-        for class in FAMILY {
-            if code & 1 == 1 {
-                a.push(class.id);
-            }
-            if code & 2 == 2 {
-                b.push(class.id);
-            }
-            code >>= 2;
-        }
+        let (by_a, by_b) = held_by(assignment, FAMILY.len());
         check(&Composition {
             what: format!("same-interface family, assignment {assignment}"),
             grassmannian: (2, 5),
             classes: classes.clone(),
-            a,
-            b,
+            a: grants(&["hand"], FAMILY, &by_a, false),
+            b: grants(&["hand"], FAMILY, &by_b, true),
             a_output: "hand",
             b_input: "hand",
             solo: false,
@@ -1030,34 +1052,26 @@ fn distinct_interfaces_and_other_spaces_match_an_independent_oracle() {
         classes.extend(space.pool.iter().copied());
 
         for configuration in 0..4 * 4usize.pow(space.pool.len() as u32) {
-            let mut code = configuration;
-            let (mut a, mut b) = (vec!["out"], vec!["in"]);
-            if code & 1 == 1 {
-                a.push("in");
+            // Leading bits: A also holds B's input, B also holds A's output.
+            let (a_holds_in, b_holds_out) = (configuration & 1 == 1, configuration & 2 == 2);
+            let (by_a, by_b) = held_by(configuration >> 2, space.pool.len());
+            // A is granted in reverse order, B forwards.
+            let mut lead_a: Vec<&str> = vec!["out"];
+            if a_holds_in {
+                lead_a.push("in");
             }
-            if code & 2 == 2 {
-                b.push("out");
+            lead_a.extend(space.pinned.iter().rev().map(|class| class.id));
+            let mut lead_b: Vec<&str> = vec!["in"];
+            if b_holds_out {
+                lead_b.push("out");
             }
-            code >>= 2;
-            for class in &space.pinned {
-                a.push(class.id);
-                b.push(class.id);
-            }
-            for class in &space.pool {
-                if code & 1 == 1 {
-                    a.push(class.id);
-                }
-                if code & 2 == 2 {
-                    b.push(class.id);
-                }
-                code >>= 2;
-            }
+            lead_b.extend(space.pinned.iter().map(|class| class.id));
             check(&Composition {
                 what: format!("Gr({k},{n}), distinct interfaces, configuration {configuration}"),
                 grassmannian: space.grassmannian,
                 classes: classes.clone(),
-                a,
-                b,
+                a: grants(&lead_a, &space.pool, &by_a, false),
+                b: grants(&lead_b, &space.pool, &by_b, true),
                 a_output: "out",
                 b_input: "in",
                 solo: false,
@@ -1070,25 +1084,25 @@ fn distinct_interfaces_and_other_spaces_match_an_independent_oracle() {
 /// was outside both families — they always create two principals — and a
 /// mutant dropping its last composed row survived. One principal then holds
 /// both interfaces, and retains each on the side that does not consume it.
-/// Every subset of each family's classes, against the same oracle.
+/// Every subset of each family's classes, granted in reverse pool order,
+/// against the same oracle — once with interfaces of class `[1]`, and once
+/// on Gr(2,4) with `[2]` consumed and `[1, 1]` taken in.
 #[test]
 fn self_composition_matches_an_independent_oracle() {
     // The same interface id on both sides, on Gr(2,5).
     let mut classes = vec![class("hand", &[1], 1)];
     classes.extend(FAMILY.iter().copied());
     for subset in 0..1usize << FAMILY.len() {
-        let mut grants = vec!["hand"];
-        for (bit, class) in FAMILY.iter().enumerate() {
-            if (subset >> bit) & 1 == 1 {
-                grants.push(class.id);
-            }
-        }
+        let held: Vec<bool> = (0..FAMILY.len())
+            .map(|bit| (subset >> bit) & 1 == 1)
+            .collect();
+        let one = grants(&["hand"], FAMILY, &held, false);
         check(&Composition {
             what: format!("self-composition, same interface, subset {subset}"),
             grassmannian: (2, 5),
             classes: classes.clone(),
-            a: grants.clone(),
-            b: grants.clone(),
+            a: one.clone(),
+            b: one,
             a_output: "hand",
             b_input: "hand",
             solo: true,
@@ -1102,26 +1116,47 @@ fn self_composition_matches_an_independent_oracle() {
         classes.extend(space.pinned.iter().copied());
         classes.extend(space.pool.iter().copied());
         for subset in 0..1usize << space.pool.len() {
-            let mut grants = vec!["out", "in"];
-            grants.extend(space.pinned.iter().map(|class| class.id));
-            for (bit, class) in space.pool.iter().enumerate() {
-                if (subset >> bit) & 1 == 1 {
-                    grants.push(class.id);
-                }
-            }
+            let held: Vec<bool> = (0..space.pool.len())
+                .map(|bit| (subset >> bit) & 1 == 1)
+                .collect();
+            let mut lead: Vec<&str> = vec!["out", "in"];
+            lead.extend(space.pinned.iter().rev().map(|class| class.id));
+            let one = grants(&lead, &space.pool, &held, false);
             check(&Composition {
                 what: format!(
                     "Gr({k},{n}), self-composition, distinct interfaces, subset {subset}"
                 ),
                 grassmannian: space.grassmannian,
                 classes: classes.clone(),
-                a: grants.clone(),
-                b: grants.clone(),
+                a: one.clone(),
+                b: one,
                 a_output: "out",
                 b_input: "in",
                 solo: true,
             });
         }
+    }
+
+    // Interfaces of another shape: `[2]` consumed and `[1, 1]` taken in, on
+    // Gr(2,4) — equal codimension, so the two share a row.
+    let pool = spaces().remove(0).pool;
+    let mut classes = vec![class("out", &[2], 2), class("in", &[1, 1], 2)];
+    classes.extend(pool.iter().copied());
+    for subset in 0..1usize << pool.len() {
+        let held: Vec<bool> = (0..pool.len())
+            .map(|bit| (subset >> bit) & 1 == 1)
+            .collect();
+        let one = grants(&["out", "in"], &pool, &held, false);
+        check(&Composition {
+            what: format!("Gr(2,4), self-composition, interfaces [2] and [1,1], subset {subset}"),
+            grassmannian: (2, 4),
+            classes: classes.clone(),
+            a: one.clone(),
+            b: one,
+            a_output: "out",
+            b_input: "in",
+            solo: true,
+        });
     }
 }
 

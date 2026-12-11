@@ -74,18 +74,21 @@ pub struct StabilityReport {
     /// — empty, or identity-only — it is the only entry.
     pub phase_diagram: Vec<StabilityBreakpoint>,
     /// The raw amari engine walls: one per distinct capability (by id, not
-    /// by class) of nonzero class dimension — none for the point class — at
-    /// the ratio codim(λ) / dim(λ) of the class's own dimension, a different
-    /// unit from the thresholds above.
+    /// by class) of nonzero class dimension — none for the point class — in
+    /// ascending order of trust level (ties unspecified), at the ratio
+    /// codim(λ) / dim(λ) of the class's own dimension, a different unit
+    /// from the thresholds above.
     pub walls: Vec<Wall>,
     pub total_capabilities: usize,
 }
 
 pub struct StabilityBreakpoint {
     pub trust_level: TrustLevel,
-    /// Capabilities whose threshold is met here, in grant order.
+    /// Capabilities whose threshold is met here, in grant order (on a
+    /// composed diagram, A's retained capabilities precede B's, each side
+    /// in its own grant order).
     pub stable_capabilities: Vec<String>,
-    /// The rest, in grant order.
+    /// The rest, in the same order.
     pub unstable_capabilities: Vec<String>,
 }
 ```

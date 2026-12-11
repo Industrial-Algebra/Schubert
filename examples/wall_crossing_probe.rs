@@ -131,14 +131,47 @@ fn run(case: &Case) -> schubert::Result<(ComposedStabilityReport, AdditiveDecomp
     Ok((report, decomposition))
 }
 
-/// The claim, checked: the report's verdict and the decomposition behind
-/// it say the same thing — the prediction equals the measurement, and no
-/// trust level is named as deviating.
+/// The stable count a report's composed rows put in force at `trust`: that
+/// of the last row at or below it, and nothing before the first row.
+fn in_force(report: &ComposedStabilityReport, trust: f64) -> usize {
+    report
+        .phase_diagram_composed
+        .phase_diagram
+        .iter()
+        .rev()
+        .find(|row| row.trust_level.value() <= trust)
+        .map_or(0, |row| row.stable_capabilities.len())
+}
+
+/// The claim, checked: the decomposition is this report's — its trust
+/// levels are the report's composed rows, and at each its measured count
+/// is what those rows hold — and its verdict is the report's, deviations
+/// included, level for level.
 fn agrees(report: &ComposedStabilityReport, decomposition: &AdditiveDecomposition) -> bool {
-    let by_vectors = decomposition.predicted == decomposition.composed;
-    report.is_additive == by_vectors
-        && report.is_additive == decomposition.deviating.is_empty()
-        && report.is_additive == report.non_additive_breakpoints.is_empty()
+    let levels_match = decomposition
+        .trust_levels
+        .iter()
+        .map(|t| t.value())
+        .eq(report
+            .phase_diagram_composed
+            .phase_diagram
+            .iter()
+            .map(|row| row.trust_level.value()));
+    let counts_match = decomposition
+        .composed
+        .iter()
+        .zip(&decomposition.trust_levels)
+        .all(|(count, trust)| in_force(report, trust.value()) == *count);
+    let deviations_match = decomposition
+        .deviating
+        .iter()
+        .map(|t| t.value())
+        .eq(report.non_additive_breakpoints.iter().map(|t| t.value()));
+    levels_match
+        && counts_match
+        && deviations_match
+        && decomposition.composition_multiplicity == report.composition_multiplicity
+        && report.is_additive == (decomposition.predicted == decomposition.composed)
 }
 
 #[cfg(not(test))]
@@ -210,9 +243,9 @@ fn main() -> schubert::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use schubert::TrustLevel;
 
-    /// Every case is additive, and its verdict says what the decomposition
-    /// behind it says.
+    /// Every case is additive, and its decomposition is its own.
     #[test]
     fn every_case_agrees_with_its_decomposition() {
         for case in cases() {
@@ -229,5 +262,36 @@ mod tests {
         let mut tampered = report;
         tampered.is_additive = false;
         assert!(!agrees(&tampered, &decomposition));
+    }
+
+    /// Another case's decomposition is not this report's, whatever its
+    /// flags say: the levels and the counts differ.
+    #[test]
+    fn another_cases_decomposition_disagrees() {
+        let (report, _) = run(&cases()[0]).expect("case");
+        let (_, other) = run(&cases()[2]).expect("case");
+        assert!(!agrees(&report, &other));
+    }
+
+    /// Measured counts must be what the report's rows hold.
+    #[test]
+    fn counts_the_rows_do_not_hold_disagree() {
+        let (report, mut decomposition) = run(&cases()[0]).expect("case");
+        decomposition.composed[1] += 1;
+        decomposition.predicted = decomposition.composed.clone();
+        assert!(!agrees(&report, &decomposition));
+    }
+
+    /// Deviations must be the same levels — not merely both empty, or both
+    /// non-empty.
+    #[test]
+    fn different_deviation_levels_disagree() {
+        let (mut report, mut decomposition) = run(&cases()[0]).expect("case");
+        report.is_additive = false;
+        report.non_additive_breakpoints = vec![TrustLevel::new(0.75)];
+        decomposition.deviating = vec![TrustLevel::new(1.0)];
+        decomposition.predicted = decomposition.composed.clone();
+        decomposition.predicted[0] += 1;
+        assert!(!agrees(&report, &decomposition));
     }
 }
