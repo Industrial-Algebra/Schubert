@@ -501,6 +501,174 @@ fn a_populated_opening_row_survives_the_verdict() {
     assert!(report.non_additive_breakpoints.is_empty());
 }
 
+/// The classes a generated family of compositions is built from, on
+/// Gr(2,5): every threshold from the identity class to the point class, and
+/// two capabilities that share one (`mid` and `twin`).
+const FAMILY: &[(&str, &[usize])] = &[
+    ("unit", &[]),      // 0
+    ("low", &[1]),      // 1/6
+    ("mid", &[2]),      // 2/6
+    ("twin", &[1, 1]),  // 2/6 — `mid`'s threshold, another capability
+    ("deep", &[2, 1]),  // 3/6
+    ("point", &[3, 3]), // 6/6
+];
+
+/// Check one composition end to end against an oracle computed here:
+/// the rows a sound diagram must have, and inclusion–exclusion over the
+/// retained capabilities — never the crate's own counting.
+fn check_composition(
+    grassmannian: (usize, usize),
+    classes: &[(&str, &[usize])],
+    a: &[&str],
+    b: &[&str],
+    interface: &str,
+    what: &str,
+) {
+    let mut acl = AccessController::new(grassmannian.0, grassmannian.1).unwrap();
+    for (id, partition) in classes {
+        let (id, partition): (&str, &[usize]) = (*id, *partition);
+        acl.register_capability(Capability::new(
+            CapabilityId::new(id).unwrap(),
+            id,
+            partition.to_vec(),
+            CapabilityKind::ReadLike,
+        ))
+        .unwrap();
+    }
+    let alice = holder(&mut acl, "alice", a).unwrap();
+    let bob = holder(&mut acl, "bob", b).unwrap();
+
+    // The oracle: thresholds straight from the public constructor, and
+    // what each side retains.
+    let thresholds: Vec<(&str, TrustLevel)> = classes
+        .iter()
+        .map(|(id, partition)| (*id, stability_threshold(grassmannian, partition).unwrap()))
+        .collect();
+    let retained = |caps: &[&str]| -> Vec<(String, TrustLevel)> {
+        caps.iter()
+            .filter(|id| **id != interface)
+            .map(|id| {
+                (
+                    (*id).to_string(),
+                    thresholds.iter().find(|(cid, _)| *cid == *id).unwrap().1,
+                )
+            })
+            .collect()
+    };
+    let side_a = retained(a);
+    let side_b = retained(b);
+    // The composed namespace is `A′ ∪ B′`, by capability id.
+    let mut composed: Vec<(String, TrustLevel)> = side_a.clone();
+    for (id, threshold) in &side_b {
+        if !composed.iter().any(|(other, _)| other == id) {
+            composed.push((id.clone(), *threshold));
+        }
+    }
+    let shared: Vec<(String, TrustLevel)> = side_a
+        .iter()
+        .filter(|(id, _)| side_b.iter().any(|(other, _)| other == id))
+        .cloned()
+        .collect();
+    let met = |side: &[(String, TrustLevel)], trust: f64| {
+        side.iter().filter(|(_, t)| t.value() <= trust).count()
+    };
+
+    let report = analyze_composed_stability(&acl, &alice, interface, &bob, interface).unwrap();
+    let d = decompose_composed_stability(&acl, &alice, interface, &bob, interface).unwrap();
+
+    // The returned rows are exactly a sound diagram's …
+    let composed_thresholds: Vec<TrustLevel> = composed.iter().map(|(_, t)| *t).collect();
+    let oracle_rows = sound_rows(&composed_thresholds);
+    let summary: Vec<(f64, usize)> = report
+        .phase_diagram_composed
+        .phase_diagram
+        .iter()
+        .map(|row| (row.trust_level.value(), row.stable_capabilities.len()))
+        .collect();
+    assert_eq!(summary, oracle_rows, "{what}: returned rows");
+    assert_eq!(
+        report.phase_diagram_composed.total_capabilities,
+        composed.len(),
+        "{what}: total capabilities"
+    );
+
+    // … the counts are read off those rows at every compared level, and
+    // agree with the oracle and with inclusion–exclusion …
+    let levels: Vec<f64> = oracle_rows.iter().map(|(trust, _)| *trust).collect();
+    assert_eq!(
+        d.trust_levels.iter().map(|t| t.value()).collect::<Vec<_>>(),
+        levels,
+        "{what}: compared levels"
+    );
+    for (i, trust) in d.trust_levels.iter().enumerate() {
+        let t = trust.value();
+        assert_eq!(
+            rows_in_force(&report.phase_diagram_composed, *trust),
+            d.composed[i],
+            "{what}: in force at {t}"
+        );
+        assert_eq!(d.composed[i], met(&composed, t), "{what}: measured at {t}");
+        assert_eq!(
+            d.predicted[i],
+            met(&side_a, t) + met(&side_b, t) - met(&shared, t),
+            "{what}: predicted at {t}"
+        );
+    }
+    // … including strictly between rows, where nothing else had looked.
+    for pair in levels.windows(2) {
+        let t = (pair[0] + pair[1]) / 2.0;
+        assert_eq!(
+            rows_in_force(&report.phase_diagram_composed, TrustLevel::new(t)),
+            met(&composed, t),
+            "{what}: in force at {t}"
+        );
+    }
+    assert!(report.is_additive, "{what}: verdict");
+    assert!(
+        report.non_additive_breakpoints.is_empty(),
+        "{what}: deviations"
+    );
+}
+
+/// Review round 7: two more shape-specific filters — one clearing a diagram
+/// made of the identity class alone, one dropping every step below 1/4 —
+/// compiled and passed every fixture. So not another fixture: every
+/// composition of a family, each checked against an oracle computed here.
+/// Each class is retained by A only, by B only, by both, or by neither —
+/// `4^6` compositions, covering every staircase these thresholds can form,
+/// with and without overlap between the sides.
+#[test]
+fn every_composition_of_a_family_matches_an_independent_oracle() {
+    let mut classes: Vec<(&str, &[usize])> = vec![("hand", &[1])];
+    classes.extend(FAMILY.iter().copied());
+
+    for assignment in 0..4usize.pow(FAMILY.len() as u32) {
+        let mut code = assignment;
+        let mut a: Vec<&str> = vec!["hand"];
+        let mut b: Vec<&str> = vec!["hand"];
+        for (id, _) in FAMILY {
+            match code % 4 {
+                1 => a.push(id),
+                2 => b.push(id),
+                3 => {
+                    a.push(id);
+                    b.push(id);
+                }
+                _ => {}
+            }
+            code /= 4;
+        }
+        check_composition(
+            (2, 5),
+            &classes,
+            &a,
+            &b,
+            "hand",
+            &format!("assignment {assignment}"),
+        );
+    }
+}
+
 /// Pre-0.6.0 defect: `stable_capabilities_at` returned the first N granted
 /// capabilities, where N was the stable count. Here the point class σ(2,2)
 /// is granted first and is stable only at full trust; `read` is stable from

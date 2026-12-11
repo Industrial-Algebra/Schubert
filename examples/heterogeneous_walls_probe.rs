@@ -10,7 +10,7 @@
 //! engine comparing itself with itself.
 //!
 //! The seam under test: the expiring capability `temp_sign` shares partition
-//! λ=[2] (threshold 1/2) with the permanent capability `audit`. When
+//! λ=\[2\] (threshold 1/2) with the permanent capability `audit`. When
 //! `temp_sign` dies, the composed breakpoint at 1/2 must survive (`audit`
 //! holds it) and only the stable count there may drop. A moved breakpoint or
 //! a failed prediction is an implementation defect — report it.

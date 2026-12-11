@@ -5,14 +5,18 @@
 //!
 //! Runs `analyze_composed_stability` over a family of operadic compositions
 //! and reports, for each, whether the composed phase diagram `P_C` is the
-//! additive combination of the constituents' retained capabilities:
+//! additive combination of the constituents' *retained* capabilities:
 //!
-//! > Is `P_C` determined by `P_A` and `P_B`?
+//! > Is `P_C = P_A′ + P_B′ − P_shared`?
 //!
-//! Under per-capability stability it is — by inclusion–exclusion,
-//! `P_C = P_A′ + P_B′ − P_shared`, a theorem rather than a measurement. The
-//! probe checks that identity case by case (the decomposition behind each
-//! verdict is printed) instead of assuming it. Where `is_additive` fails,
+//! Under per-capability stability it is — a theorem rather than a
+//! measurement. The law does not read on two count staircases alone: the
+//! same pair of retained count diagrams composes to a different `P_C`
+//! depending on which capabilities the two sides share. It reads on the
+//! *labelled* retained diagrams — equivalently, on both retained count
+//! diagrams and their shared count diagram — and the probe prints all
+//! three. It checks the identity case by case (the decomposition behind
+//! each verdict) instead of assuming it. Where `is_additive` fails,
 //! the deviating trust levels (`non_additive_breakpoints`) name an
 //! implementation defect; genuine emergence is a claim about an
 //! interaction-aware law and is tested with
