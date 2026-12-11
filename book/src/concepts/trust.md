@@ -40,15 +40,18 @@ A capability is stable at any positive trust from its threshold
 `|λ| / (k · (n − k))` upward, so as trust drops, higher-codimension
 capabilities become unstable first.
 
-## Trust Sensitivity by Kind
+## Trust thresholds on Gr(2,4)
 
-| CapabilityKind | Degradation Pattern |
-|---|---|
-| ReadLike | Degrades below ~0.3 trust |
-| WriteLike | Degrades below ~0.5 trust |
-| AdminLike | Degrades below ~0.7 trust |
+| Schubert partition λ | Codimension \|λ\| | Stability threshold |
+|---|---:|---:|
+| `[1]` | 1 | 0.25 |
+| `[2]` | 2 | 0.50 |
+| `[2,1]` | 3 | 0.75 |
 
-This models the security principle that powerful operations require higher trust.
+The threshold is the partition's codimension divided by the Grassmannian's
+dimension (4 here), not a property of `CapabilityKind`. For example, an
+`AdminLike` capability with `[1]` is stable at 0.25, while a `ReadLike`
+capability with `[2,1]` needs trust of at least 0.75.
 
 ## Surreal Trust Levels
 

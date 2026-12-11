@@ -131,16 +131,14 @@ fn run(case: &Case) -> schubert::Result<(ComposedStabilityReport, AdditiveDecomp
     Ok((report, decomposition))
 }
 
-/// The stable count a report's composed rows put in force at `trust`: that
-/// of the last row at or below it, and nothing before the first row.
-fn in_force(report: &ComposedStabilityReport, trust: f64) -> usize {
+/// Stable capability IDs on the last row at or below `trust`.
+fn in_force(report: &schubert::stability::StabilityReport, trust: f64) -> &[String] {
     report
-        .phase_diagram_composed
         .phase_diagram
         .iter()
         .rev()
         .find(|row| row.trust_level.value() <= trust)
-        .map_or(0, |row| row.stable_capabilities.len())
+        .map_or(&[], |row| row.stable_capabilities.as_slice())
 }
 
 /// The claim, checked: the decomposition is this report's — its trust
@@ -157,16 +155,54 @@ fn agrees(report: &ComposedStabilityReport, decomposition: &AdditiveDecompositio
             .phase_diagram
             .iter()
             .map(|row| row.trust_level.value()));
-    let counts_match = decomposition
-        .composed
+    let d = decomposition;
+    if [
+        &d.retained_a,
+        &d.retained_b,
+        &d.shared,
+        &d.predicted,
+        &d.composed,
+    ]
+    .iter()
+    .any(|counts| counts.len() != d.trust_levels.len())
+    {
+        return false;
+    }
+    let counts_match = d.trust_levels.iter().enumerate().all(|(i, trust)| {
+        let t = trust.value();
+        let a = in_force(&report.phase_diagram_a, t)
+            .iter()
+            .filter(|id| **id != report.interface.output);
+        let b = in_force(&report.phase_diagram_b, t)
+            .iter()
+            .filter(|id| **id != report.interface.input);
+        let shared = a
+            .clone()
+            .filter(|id| b.clone().any(|other| other == *id))
+            .count();
+        let (a, b) = (a.count(), b.count());
+        (
+            d.retained_a[i],
+            d.retained_b[i],
+            d.shared[i],
+            d.predicted[i],
+            d.composed[i],
+        ) == (
+            a,
+            b,
+            shared,
+            a + b - shared,
+            in_force(&report.phase_diagram_composed, t).len(),
+        )
+    });
+    let deviations = d
+        .trust_levels
         .iter()
-        .zip(&decomposition.trust_levels)
-        .all(|(count, trust)| in_force(report, trust.value()) == *count);
-    let deviations_match = decomposition
-        .deviating
-        .iter()
-        .map(|t| t.value())
-        .eq(report.non_additive_breakpoints.iter().map(|t| t.value()));
+        .enumerate()
+        .filter(|(i, _)| d.predicted[*i] != d.composed[*i])
+        .map(|(_, t)| t.value());
+    let deviations_match = deviations.clone().eq(d.deviating.iter().map(|t| t.value()))
+        && deviations.eq(report.non_additive_breakpoints.iter().map(|t| t.value()));
     levels_match
         && counts_match
         && deviations_match
@@ -271,6 +307,34 @@ mod tests {
         let (report, _) = run(&cases()[0]).expect("case");
         let (_, other) = run(&cases()[2]).expect("case");
         assert!(!agrees(&report, &other));
+    }
+
+    #[test]
+    fn equal_totals_do_not_imply_equal_constituents() {
+        let (report, _) = run(&cases()[2]).expect("case");
+        let (_, other) = run(&cases()[3]).expect("case");
+        assert!(!agrees(&report, &other));
+    }
+
+    #[test]
+    fn truncated_counts_disagree() {
+        let (report, mut d) = run(&cases()[0]).expect("case");
+        d.composed.pop();
+        d.predicted.pop();
+        assert!(!agrees(&report, &d));
+    }
+
+    #[test]
+    fn matching_but_misplaced_deviations_disagree() {
+        let (mut report, mut d) = run(&cases()[0]).expect("case");
+        report.is_additive = false;
+        d.composed[1] += 1;
+        report.phase_diagram_composed.phase_diagram[1]
+            .stable_capabilities
+            .push("extra".into());
+        report.non_additive_breakpoints = vec![TrustLevel::new(1.0)];
+        d.deviating = report.non_additive_breakpoints.clone();
+        assert!(!agrees(&report, &d));
     }
 
     /// Measured counts must be what the report's rows hold.

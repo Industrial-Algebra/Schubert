@@ -233,8 +233,8 @@ pub struct StabilityBreakpoint {
     /// Capability IDs that remain stable above this threshold, in grant
     /// order.
     pub stable_capabilities: Vec<String>,
-    /// Capability IDs that become unstable below this threshold, in grant
-    /// order.
+    /// Complement of `stable_capabilities` at this row, in grant order:
+    /// the capability IDs whose stability threshold is above this trust level.
     pub unstable_capabilities: Vec<String>,
 }
 

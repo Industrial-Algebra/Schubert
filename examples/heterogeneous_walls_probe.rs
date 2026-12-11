@@ -31,10 +31,8 @@
 //! cargo run --example heterogeneous_walls_probe --features crypto
 //! ```
 
-#[cfg(not(test))]
 use schubert::crypto::{CapabilityIssuer, GrantVerifier};
 use schubert::stability::{analyze_composed_stability, ComposedStabilityReport};
-#[cfg(not(test))]
 use schubert::SchubertError;
 use schubert::{AccessController, Capability, CapabilityId, CapabilityKind, PrincipalId};
 
@@ -174,32 +172,49 @@ fn classify(pre: &ComposedStabilityReport, post: &ComposedStabilityReport) -> Ou
     Outcome::Superposed
 }
 
-/// The time-wall half: an expiring grant in cryptographic space.
-#[cfg(not(test))]
-fn time_wall() -> schubert::Result<()> {
+fn classify_expiry(
+    expired: &CapabilityId,
+    pre: &ComposedStabilityReport,
+    post: &ComposedStabilityReport,
+) -> Outcome {
+    if expired.as_str() != EXPIRING {
+        return Outcome::Defect(format!(
+            "the verified grant expired for {expired}, not {EXPIRING}"
+        ));
+    }
+    classify(pre, post)
+}
+
+/// Return the capability from the token whose expiry was verified.
+fn time_wall(id: &str) -> schubert::Result<CapabilityId> {
     let issuer = CapabilityIssuer::generate();
     let verifier = GrantVerifier::new(issuer.public_key())?;
     let pa = PrincipalId::new("wall-a")?;
 
-    let grant =
-        issuer.issue_grant_with_expiry(pa, &[(CapabilityId::new(EXPIRING)?, vec![2])], 1000)?;
+    let grant = issuer.issue_grant_with_expiry(pa, &[(CapabilityId::new(id)?, vec![2])], 1000)?;
 
+    let [entry] = grant.capabilities.as_slice() else {
+        return Err(SchubertError::Generic(
+            "expected a single signed capability".into(),
+        ));
+    };
+    let signed = &entry.id;
     let valid = verifier.verify_at(&grant, 999);
-    println!("Time wall: verify_at(temp_sign grant, now=999) -> {valid:?}");
+    println!("Time wall: verify_at({signed} grant, now=999) -> {valid:?}");
     assert!(valid.is_ok(), "grant must be valid before expiry");
 
     let expired = verifier.verify_at(&grant, 1000);
-    println!("Time wall: verify_at(temp_sign grant, now=1000) -> {expired:?}");
+    println!("Time wall: verify_at({signed} grant, now=1000) -> {expired:?}");
     assert!(
         matches!(expired, Err(SchubertError::GrantExpired { .. })),
         "verify_at is inclusive: now >= expires_at kills the grant"
     );
-    Ok(())
+    Ok(signed.clone())
 }
 
 #[cfg(not(test))]
 fn main() -> schubert::Result<()> {
-    time_wall()?;
+    let expired = time_wall(EXPIRING)?;
 
     let (report_pre, report_post) = probe()?;
 
@@ -218,7 +233,7 @@ fn main() -> schubert::Result<()> {
     }
 
     println!("\n{}", "-".repeat(64));
-    match classify(&report_pre, &report_post) {
+    match classify_expiry(&expired, &report_pre, &report_post) {
         Outcome::Superposed => {
             println!("WALLS SUPERPOSE — the λ=[2] wall survives temp_sign's death via");
             println!("audit: the composed breakpoint set is unchanged across the time cliff,");
@@ -242,11 +257,22 @@ fn main() -> schubert::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn signing_the_survivor_is_a_defect() {
+        let expired = time_wall(PERMANENT).expect("expiry");
+        let (pre, post) = probe().expect("scenario");
+        assert!(matches!(
+            classify_expiry(&expired, &pre, &post),
+            Outcome::Defect(_)
+        ));
+    }
+
     /// The claim holds on the scenario as built.
     #[test]
     fn the_scenario_superposes() {
         let (pre, post) = probe().expect("scenario");
-        assert_eq!(classify(&pre, &post), Outcome::Superposed);
+        let expired = time_wall(EXPIRING).expect("expiry");
+        assert_eq!(classify_expiry(&expired, &pre, &post), Outcome::Superposed);
     }
 
     /// A post-cliff slice that lost nothing is a defect: the probe says so
