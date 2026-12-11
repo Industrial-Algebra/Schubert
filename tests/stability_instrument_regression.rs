@@ -334,6 +334,71 @@ fn raw_walls_are_one_per_distinct_capability() {
     assert_eq!(report.total_capabilities, 2);
 }
 
+/// Review round 4: every fixture in this file lived on Gr(2,4), whose
+/// thresholds are quarters — exact even after a trip through `f32`. On
+/// Gr(2,5) the threshold of `(2)` is `2/6`, which is not, and this pins the
+/// public contract between the two halves of the instrument on it: the rows
+/// a report returns are the rows its verdict measured.
+#[test]
+fn returned_rows_match_the_verdict_at_a_non_binary_threshold() {
+    let mut acl = AccessController::new(2, 5).unwrap();
+    for (id, partition) in [
+        ("handoff", vec![1]),
+        ("audit", vec![2]),
+        ("deep", vec![2, 1]),
+    ] {
+        acl.register_capability(Capability::new(
+            CapabilityId::new(id).unwrap(),
+            id,
+            partition,
+            CapabilityKind::ReadLike,
+        ))
+        .unwrap();
+    }
+    let alice = holder(&mut acl, "alice", &["handoff", "audit"]).unwrap();
+    let bob = holder(&mut acl, "bob", &["handoff", "deep"]).unwrap();
+
+    let audit = stability_threshold((2, 5), &[2]).unwrap();
+    let deep = stability_threshold((2, 5), &[2, 1]).unwrap();
+    assert_eq!(audit.value(), 2.0 / 6.0);
+    assert_ne!(audit.value() as f32 as f64, audit.value());
+
+    let report = analyze_composed_stability(&acl, &alice, "handoff", &bob, "handoff").unwrap();
+    let d = decompose_composed_stability(&acl, &alice, "handoff", &bob, "handoff").unwrap();
+
+    // The returned composed rows are exactly the thresholds, at `f64` precision.
+    let rows: Vec<TrustLevel> = report
+        .phase_diagram_composed
+        .phase_diagram
+        .iter()
+        .map(|row| row.trust_level)
+        .collect();
+    assert_eq!(rows, vec![TrustLevel::NONE, audit, deep]);
+    // Every returned row was compared …
+    for row in &rows {
+        assert!(
+            d.trust_levels.contains(row),
+            "row at {} not compared",
+            row.value()
+        );
+    }
+    // … and the measured counts are the in-force counts of those rows.
+    for (trust, measured) in d.trust_levels.iter().zip(&d.composed) {
+        let in_force = report
+            .phase_diagram_composed
+            .phase_diagram
+            .iter()
+            .rev()
+            .find(|row| row.trust_level <= *trust)
+            .map(|row| row.stable_capabilities.len())
+            .unwrap_or(0);
+        assert_eq!(in_force, *measured, "at trust {}", trust.value());
+    }
+    assert!(report.is_additive);
+    assert_eq!(report.is_additive, d.deviating.is_empty());
+    assert_eq!(report.non_additive_breakpoints, d.deviating);
+}
+
 /// Pre-0.6.0 defect: `stable_capabilities_at` returned the first N granted
 /// capabilities, where N was the stable count. Here the point class σ(2,2)
 /// is granted first and is stable only at full trust; `read` is stable from

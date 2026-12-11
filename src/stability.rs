@@ -321,18 +321,24 @@ pub(crate) fn build_stability_report(
     principal_id: &PrincipalId,
     namespace: &Namespace,
 ) -> Result<StabilityReport> {
-    Ok(namespace_diagram(namespace)?.labelled(principal_id.clone()))
+    Ok(namespace_diagram(namespace, phase_diagram_breakpoints)?.labelled(principal_id.clone()))
 }
 
 /// Everything in a [`StabilityReport`] that depends on the held namespace
 /// alone — the report without its principal. Measuring takes no id, so the
 /// composed diagram can be taken before any label for it exists.
 struct NamespaceDiagram {
-    /// Each distinct held capability with its threshold, in grant order.
-    thresholds: Vec<(String, TrustLevel)>,
     phase_diagram: Vec<StabilityBreakpoint>,
     walls: Vec<Wall>,
+    /// Distinct capabilities held — all the thresholds are still needed
+    /// for. The verdict never reads a threshold: it measures rows.
+    total_capabilities: usize,
 }
+
+/// Produces a namespace's phase-diagram rows from its thresholds. A plain
+/// function, so a test can drive the whole composition path with a drifted
+/// producer and check that the verdict is about the rows it returns.
+type RowProducer = fn(&[(String, TrustLevel)]) -> Vec<StabilityBreakpoint>;
 
 impl NamespaceDiagram {
     /// Trust levels to compare this diagram on: `grid` plus every entry of
@@ -342,8 +348,9 @@ impl NamespaceDiagram {
     }
 
     /// The stable count this diagram puts in force at `trust`: its last
-    /// entry at or below `trust` (the opening entry is the limit just above
-    /// zero), or zero before the first entry.
+    /// entry at or below `trust`, or zero before the first entry. A row at
+    /// `0.0` is the limit just above zero; a first row above zero is read
+    /// as-is, not as that limit.
     fn count_at(&self, trust: f64) -> usize {
         self.phase_diagram
             .iter()
@@ -359,7 +366,7 @@ impl NamespaceDiagram {
             principal,
             phase_diagram: self.phase_diagram,
             walls: self.walls,
-            total_capabilities: self.thresholds.len(),
+            total_capabilities: self.total_capabilities,
         }
     }
 }
@@ -369,16 +376,16 @@ impl NamespaceDiagram {
 /// Returns the [`stability_threshold`] error for any held class that does
 /// not fit the namespace's Grassmannian, or whose Grassmannian's dimension
 /// is outside the bounds that function accepts.
-fn namespace_diagram(namespace: &Namespace) -> Result<NamespaceDiagram> {
+fn namespace_diagram(namespace: &Namespace, produce: RowProducer) -> Result<NamespaceDiagram> {
     let thresholds = namespace_thresholds(namespace)?;
     let mut walls = WallCrossingEngine::new(namespace.grassmannian).compute_walls(namespace);
     // One wall per distinct capability, whatever duplicates the namespace holds.
     let mut seen = std::collections::HashSet::new();
     walls.retain(|wall| seen.insert(wall.destabilized_class.to_string()));
     Ok(NamespaceDiagram {
-        phase_diagram: phase_diagram_breakpoints(&thresholds),
-        thresholds,
+        phase_diagram: produce(&thresholds),
         walls,
+        total_capabilities: thresholds.len(),
     })
 }
 
@@ -589,11 +596,14 @@ pub struct ComposedStabilityReport {
     /// the grid plus each entry of `phase_diagram_composed` (see
     /// [`AdditiveDecomposition`]).
     ///
-    /// For a well-formed diagram — finite trust levels in ascending order,
-    /// as this crate emits — agreement at those points is agreement of the
-    /// two count staircases over the whole interval, the opening entry read
-    /// as the limit just above zero. The verdict compares counts only: it
-    /// does not validate ids, labels, or the structure of the entries.
+    /// For a well-formed diagram — trust levels in `[0, 1]` in ascending
+    /// order, as this crate emits — agreement at those points is agreement
+    /// of the two count staircases over the whole of `[0, 1]`. A row at
+    /// `0.0` is read as the limit just above zero; before a first row above
+    /// zero a diagram counts nothing. The verdict compares counts only: it
+    /// does not validate ids, labels, or the structure of the entries, and a
+    /// row outside `[0, 1]` is named in `non_additive_breakpoints` at its
+    /// clamped value.
     ///
     /// Stability is per-capability, so by inclusion–exclusion this is a
     /// theorem: the flag guards the engine against implementation drift.
@@ -629,8 +639,36 @@ pub fn analyze_composed_stability(
     principal_b: &PrincipalId,
     input_cap: &str,
 ) -> Result<ComposedStabilityReport> {
-    let (decomposition, composed_diagram) =
-        decompose(acl, principal_a, output_cap, principal_b, input_cap)?;
+    analyze_composed(
+        acl,
+        principal_a,
+        output_cap,
+        principal_b,
+        input_cap,
+        phase_diagram_breakpoints,
+    )
+}
+
+/// [`analyze_composed_stability`] with the composed diagram's rows produced
+/// by `produce`: the seam a test uses to drive the whole composition path
+/// with a drifted producer, and check that the verdict is about the rows it
+/// returns.
+fn analyze_composed(
+    acl: &AccessController,
+    principal_a: &PrincipalId,
+    output_cap: &str,
+    principal_b: &PrincipalId,
+    input_cap: &str,
+    produce: RowProducer,
+) -> Result<ComposedStabilityReport> {
+    let (decomposition, composed_diagram) = decompose(
+        acl,
+        principal_a,
+        output_cap,
+        principal_b,
+        input_cap,
+        produce,
+    )?;
     let report_a = analyze_stability(acl, principal_a)?;
     let report_b = analyze_stability(acl, principal_b)?;
     // Only the label needs an id, so only here can one be rejected — the
@@ -683,9 +721,11 @@ pub struct AdditiveDecomposition {
     /// [`compose`](crate::composition::compose)).
     pub composition_multiplicity: u64,
     /// Trust levels evaluated, ascending: zero plus the distinct positive
-    /// thresholds from both retained sides and the composed side, plus
-    /// every entry of the returned composed diagram (a subset of those
-    /// thresholds when the instrument is sound).
+    /// thresholds from both retained sides — where the prediction can
+    /// change — plus every entry of the returned composed diagram — where
+    /// the measurement can. When the instrument is sound the diagram's
+    /// entries are a subset of the thresholds, each clamped into the unit
+    /// interval.
     pub trust_levels: Vec<TrustLevel>,
     /// Stable count of `A′` at each trust level.
     pub retained_a: Vec<usize>,
@@ -813,19 +853,29 @@ pub fn decompose_composed_stability(
     principal_b: &PrincipalId,
     input_cap: &str,
 ) -> Result<AdditiveDecomposition> {
-    decompose(acl, principal_a, output_cap, principal_b, input_cap)
-        .map(|(decomposition, _)| decomposition)
+    decompose(
+        acl,
+        principal_a,
+        output_cap,
+        principal_b,
+        input_cap,
+        phase_diagram_breakpoints,
+    )
+    .map(|(decomposition, _)| decomposition)
 }
 
 /// The arithmetic behind [`analyze_composed_stability`]: the decomposition,
 /// and the composed diagram it was measured on — the very one that call
 /// returns. No principal id takes part; the label is attached afterwards.
+/// The composed rows are whatever `produce` makes of the composed
+/// thresholds.
 fn decompose(
     acl: &AccessController,
     principal_a: &PrincipalId,
     output_cap: &str,
     principal_b: &PrincipalId,
     input_cap: &str,
+    produce: RowProducer,
 ) -> Result<(AdditiveDecomposition, NamespaceDiagram)> {
     // Resolve both principals first, so an unknown one is reported as such
     // even if the other holds an invalid class; then validate both ORIGINAL
@@ -843,7 +893,7 @@ fn decompose(
 
     let a_thresholds = namespace_thresholds(&a_retained)?;
     let b_thresholds = namespace_thresholds(&b_retained)?;
-    let composed_diagram = namespace_diagram(&composed_ns)?;
+    let composed_diagram = namespace_diagram(&composed_ns, produce)?;
     // The verdict reads the composed diagram here, once; this is the same
     // value `analyze_composed_stability` returns.
     let decomposition = measure(
@@ -879,11 +929,7 @@ fn measure(
     // Compare on the grid and at every step the returned diagram takes: a
     // step off the grid is itself a deviation, and sampling on the grid
     // alone would step over it.
-    let samples = composed.compared_on(composition_grid(
-        retained_a,
-        retained_b,
-        &composed.thresholds,
-    ));
+    let samples = composed.compared_on(composition_grid(retained_a, retained_b));
     let trust_levels: Vec<TrustLevel> = samples.iter().map(|t| TrustLevel::new(*t)).collect();
     let retained_a_counts: Vec<usize> = samples
         .iter()
@@ -910,20 +956,17 @@ fn measure(
     )
 }
 
-/// Trust levels to compare on: zero plus every distinct positive threshold
-/// from both retained sides and the composed side. The grid belongs to no
+/// Where the predicted staircase can change: zero plus every distinct
+/// positive threshold from both retained sides. The grid belongs to no
 /// single side, so a side that lost a capability cannot hide the difference.
+/// Where the measured staircase can change is the returned diagram's own
+/// rows, which [`comparison_grid`] adds — the composed namespace is
+/// `A′ ∪ B′`, so its thresholds are already all here.
 fn composition_grid(
     retained_a: &[(String, TrustLevel)],
     retained_b: &[(String, TrustLevel)],
-    composed: &[(String, TrustLevel)],
 ) -> Vec<f64> {
-    let grid: Vec<(String, TrustLevel)> = retained_a
-        .iter()
-        .chain(retained_b)
-        .chain(composed)
-        .cloned()
-        .collect();
+    let grid: Vec<(String, TrustLevel)> = retained_a.iter().chain(retained_b).cloned().collect();
     sample_points(&grid)
 }
 
@@ -1268,15 +1311,11 @@ mod tests {
     }
 
     #[test]
-    fn grid_is_the_union_of_every_side() {
-        // Each side holds a threshold no other side has.
+    fn grid_is_the_union_of_both_retained_sides() {
+        // Each side holds a threshold the other lacks.
         let a = [("deep".to_string(), TrustLevel::new(0.75))];
         let b = [("audit".to_string(), TrustLevel::new(0.5))];
-        let composed = [("read".to_string(), TrustLevel::new(0.25))];
-        assert_eq!(
-            composition_grid(&a, &b, &composed),
-            vec![0.0, 0.25, 0.5, 0.75]
-        );
+        assert_eq!(composition_grid(&a, &b), vec![0.0, 0.5, 0.75]);
     }
 
     /// The comparison grid is the union grid plus every step the returned
@@ -1295,7 +1334,6 @@ mod tests {
         let grid = composition_grid(
             &[("read".to_string(), TrustLevel::new(0.5))],
             &[("sign".to_string(), TrustLevel::new(0.75))],
-            &[],
         );
         assert_eq!(grid, vec![0.0, 0.5, 0.75]);
         // Union, ascending, without duplicates.
@@ -1328,18 +1366,14 @@ mod tests {
     fn verdict_path_sees_a_step_off_the_grid() {
         let retained_a = [("audit".to_string(), TrustLevel::new(0.5))];
         let retained_b = [("deep".to_string(), TrustLevel::new(0.75))];
-        let thresholds = vec![
-            ("audit".to_string(), TrustLevel::new(0.5)),
-            ("deep".to_string(), TrustLevel::new(0.75)),
-        ];
         // The emitted diagram steps 0.05 early.
         let drifted = NamespaceDiagram {
-            thresholds: thresholds.clone(),
             phase_diagram: phase_diagram_breakpoints(&[
                 ("audit".to_string(), TrustLevel::new(0.45)),
                 ("deep".to_string(), TrustLevel::new(0.7)),
             ]),
             walls: Vec::new(),
+            total_capabilities: 2,
         };
         let d = measure(1, &retained_a, &retained_b, &drifted).unwrap();
         let levels =
@@ -1352,17 +1386,138 @@ mod tests {
 
         // The same sides behind a diagram that steps on the grid are additive.
         let sound = NamespaceDiagram {
-            thresholds,
             phase_diagram: phase_diagram_breakpoints(&[
                 ("audit".to_string(), TrustLevel::new(0.5)),
                 ("deep".to_string(), TrustLevel::new(0.75)),
             ]),
             walls: Vec::new(),
+            total_capabilities: 2,
         };
         let d = measure(1, &retained_a, &retained_b, &sound).unwrap();
         assert_eq!(levels(&d.trust_levels), vec![0.0, 0.5, 0.75]);
         assert_eq!(d.composed, vec![0, 1, 2]);
         assert!(d.deviating.is_empty());
+    }
+
+    /// A phase-diagram row, as a drifted producer might emit it.
+    fn row(trust: f64, stable: &[&str]) -> StabilityBreakpoint {
+        StabilityBreakpoint {
+            trust_level: TrustLevel::new(trust),
+            stable_capabilities: stable.iter().map(|id| (*id).to_string()).collect(),
+            unstable_capabilities: Vec::new(),
+        }
+    }
+
+    /// The trust levels of a list, as plain values.
+    fn levels(trusts: &[TrustLevel]) -> Vec<f64> {
+        trusts.iter().map(|t| t.value()).collect()
+    }
+
+    /// A producer whose rows step 0.05 early — the drift the comparison
+    /// grid exists for.
+    fn early_rows(thresholds: &[(String, TrustLevel)]) -> Vec<StabilityBreakpoint> {
+        let shifted: Vec<(String, TrustLevel)> = thresholds
+            .iter()
+            .map(|(id, t)| (id.clone(), TrustLevel::new((t.value() - 0.05).max(0.0))))
+            .collect();
+        phase_diagram_breakpoints(&shifted)
+    }
+
+    /// Review round 4: the verdict test covered increasing steps only, so a
+    /// grid that quietly skipped decreasing rows passed the whole suite. A
+    /// transient dip off the grid is a deviation like any other.
+    #[test]
+    fn verdict_path_sees_a_decrease_off_the_grid() {
+        let retained_a = [("audit".to_string(), TrustLevel::new(0.5))];
+        let retained_b = [("deep".to_string(), TrustLevel::new(0.75))];
+        let dipping = NamespaceDiagram {
+            // Stable as predicted, except that audit drops out at 0.6 and
+            // returns at 0.65.
+            phase_diagram: vec![
+                row(0.0, &[]),
+                row(0.5, &["audit"]),
+                row(0.6, &[]),
+                row(0.65, &["audit"]),
+                row(0.75, &["audit", "deep"]),
+            ],
+            walls: Vec::new(),
+            total_capabilities: 2,
+        };
+        let d = measure(1, &retained_a, &retained_b, &dipping).unwrap();
+        assert_eq!(levels(&d.trust_levels), vec![0.0, 0.5, 0.6, 0.65, 0.75]);
+        assert_eq!(d.predicted, vec![0, 1, 1, 1, 2]);
+        assert_eq!(d.composed, vec![0, 1, 0, 1, 2]);
+        assert_eq!(levels(&d.deviating), vec![0.6]);
+    }
+
+    /// Review round 4: before its first row a diagram counts nothing — that
+    /// is what the verdict must read, not the thresholds, which would put
+    /// the identity there. The right-limit convention belongs to a row *at*
+    /// `0.0`; a diagram without one is wrong from the start.
+    #[test]
+    fn verdict_path_reads_nothing_before_the_first_row() {
+        let retained_a = [("identity".to_string(), TrustLevel::NONE)];
+        let retained_b = [("point".to_string(), TrustLevel::FULL)];
+        // The opening row is emitted 0.05 late.
+        let delayed = NamespaceDiagram {
+            phase_diagram: vec![row(0.05, &["identity"]), row(1.0, &["identity", "point"])],
+            walls: Vec::new(),
+            total_capabilities: 2,
+        };
+        assert_eq!(delayed.count_at(0.0), 0);
+        let d = measure(1, &retained_a, &retained_b, &delayed).unwrap();
+        assert_eq!(levels(&d.trust_levels), vec![0.0, 0.05, 1.0]);
+        assert_eq!(d.predicted, vec![1, 1, 2]);
+        assert_eq!(d.composed, vec![0, 1, 2]);
+        assert_eq!(levels(&d.deviating), vec![0.0]);
+    }
+
+    /// Review round 4: with the verdict path tested on its own, nothing tied
+    /// the verdict to the rows actually returned — rounding the rows while
+    /// labelling, or measuring a rebuilt diagram, both left the suite green
+    /// while the returned diagram contradicted the verdict. This drives the
+    /// whole composition path with a drifted producer and checks both ends.
+    #[test]
+    fn returned_rows_are_the_rows_the_verdict_measured() {
+        let mut acl = AccessController::new(2, 4).unwrap();
+        for (id, partition) in [
+            ("handoff", vec![1]),
+            ("audit", vec![2]),
+            ("deep", vec![2, 1]),
+        ] {
+            acl.register_capability(Capability::new(
+                crate::CapabilityId::new(id).unwrap(),
+                id,
+                partition,
+                CapabilityKind::ReadLike,
+            ))
+            .unwrap();
+        }
+        let alice = acl
+            .create_principal(crate::PrincipalId::new("alice").unwrap())
+            .unwrap();
+        let bob = acl
+            .create_principal(crate::PrincipalId::new("bob").unwrap())
+            .unwrap();
+        for holder in [&alice, &bob] {
+            acl.grant(holder, "handoff").unwrap();
+        }
+        acl.grant(&alice, "audit").unwrap();
+        acl.grant(&bob, "deep").unwrap();
+
+        let report =
+            analyze_composed(&acl, &alice, "handoff", &bob, "handoff", early_rows).unwrap();
+        // The rows came from the drifted producer …
+        let returned: Vec<(f64, usize)> = report
+            .phase_diagram_composed
+            .phase_diagram
+            .iter()
+            .map(|row| (row.trust_level.value(), row.stable_capabilities.len()))
+            .collect();
+        assert_eq!(returned, vec![(0.0, 0), (0.45, 1), (0.7, 2)]);
+        // … and the verdict is about exactly those rows.
+        assert!(!report.is_additive);
+        assert_eq!(levels(&report.non_additive_breakpoints), vec![0.45, 0.7]);
     }
 
     /// `deviating_against` recomputes from the public `composed` on every
