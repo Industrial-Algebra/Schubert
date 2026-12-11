@@ -91,11 +91,13 @@ required-features = ["crypto"]
 [[example]]
 name = "wall_crossing_probe"
 path = "examples/wall_crossing_probe.rs"
+test = true
 
 [[example]]
 name = "heterogeneous_walls_probe"
 path = "examples/heterogeneous_walls_probe.rs"
 required-features = ["crypto"]
+test = true
 
 [[bench]]
 name = "computation_paths"

@@ -230,9 +230,11 @@ pub fn is_stable_at(trust: TrustLevel, threshold: TrustLevel) -> bool {
 pub struct StabilityBreakpoint {
     /// The trust level at which this transition occurs.
     pub trust_level: TrustLevel,
-    /// Capability IDs that remain stable above this threshold.
+    /// Capability IDs that remain stable above this threshold, in grant
+    /// order.
     pub stable_capabilities: Vec<String>,
-    /// Capability IDs that become unstable below this threshold.
+    /// Capability IDs that become unstable below this threshold, in grant
+    /// order.
     pub unstable_capabilities: Vec<String>,
 }
 
@@ -263,6 +265,8 @@ pub struct StabilityReport {
     /// `codim(λ) / dim(λ)` of the class's own dimension — not the ambient
     /// `n` — a different unit from the diagram, which counts under
     /// [`stability_threshold`]. The identity class's wall sits at `0.0`.
+    /// The walls are listed in ascending trust order, as the engine lists
+    /// them; the order among walls at one trust level is not specified.
     #[cfg_attr(feature = "serde", serde(skip, default))]
     pub walls: Vec<Wall>,
     /// Total capabilities held by the principal.
@@ -597,7 +601,8 @@ pub struct ComposedStabilityReport {
     /// Phase diagram of `B` (all its capabilities).
     pub phase_diagram_b: StabilityReport,
     /// Phase diagram of the composed principal `C = A ∘_S B`, whose
-    /// `principal` is the synthesized label `composed(<A> ∘ <B>)`.
+    /// `principal` is the synthesized label `composed(<A> ∘ <B>)`. Its rows
+    /// list A's retained capabilities in A's grant order, then B's in B's.
     pub phase_diagram_composed: StabilityReport,
     /// `true` iff `P_C` equals the additive prediction
     /// `retained_A + retained_B − shared` at every trust level compared —

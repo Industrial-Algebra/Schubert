@@ -200,6 +200,17 @@ mod tests {
         acl
     }
 
+    /// A principal holding `caps`, granted in that order.
+    fn holder(acl: &mut AccessController, name: &str, caps: &[&str]) -> PrincipalId {
+        let id = acl
+            .create_principal(PrincipalId::new(name).expect("valid id"))
+            .unwrap();
+        for cap in caps {
+            acl.grant(&id, cap).unwrap();
+        }
+        id
+    }
+
     #[test]
     fn compose_two_principals() {
         let mut acl = make_acl();
@@ -254,15 +265,6 @@ mod tests {
     /// whenever an interface was not granted first.
     #[test]
     fn multiplicity_does_not_depend_on_grant_order() {
-        fn holder(acl: &mut AccessController, name: &str, caps: &[&str]) -> PrincipalId {
-            let id = acl
-                .create_principal(PrincipalId::new(name).expect("valid id"))
-                .unwrap();
-            for cap in caps {
-                acl.grant(&id, cap).unwrap();
-            }
-            id
-        }
         let mut acl = make_acl();
         let interface_first = holder(&mut acl, "output-first", &["out", "keep_a"]);
         let interface_second = holder(&mut acl, "output-second", &["keep_a", "out"]);
@@ -290,5 +292,26 @@ mod tests {
                 .multiplicity,
             degree
         );
+    }
+
+    /// Two interface classes of equal codimension but different shape —
+    /// `[2]` and `[1, 1]` on `Gr(2, 4)` — compose with degree 1 as well:
+    /// the degree reads the marked interfaces, whatever their partitions.
+    #[test]
+    fn multiplicity_does_not_depend_on_the_interface_classes_matching() {
+        let mut acl = AccessController::new(2, 4).unwrap();
+        for (id, partition) in [("out", vec![2]), ("in", vec![1, 1]), ("keep", vec![1])] {
+            acl.register_capability(Capability::new(
+                CapabilityId::new(id).expect("valid id"),
+                id,
+                partition,
+                CapabilityKind::ReadLike,
+            ))
+            .unwrap();
+        }
+        // The output is granted second, and the two classes differ in shape.
+        let a = holder(&mut acl, "shape-a", &["keep", "out"]);
+        let b = holder(&mut acl, "shape-b", &["in"]);
+        assert_eq!(compose(&acl, &a, "out", &b, "in").unwrap().multiplicity, 1);
     }
 }

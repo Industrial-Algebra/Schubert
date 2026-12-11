@@ -536,19 +536,13 @@ struct Composition {
 }
 
 /// A diagram as the oracle states it: at each trust level, the ids stable
-/// there and the ids not. Each set is sorted — no order is promised for
-/// these lists, only their membership.
+/// there and the ids not — each list in the namespace's grant order, the
+/// order the book promises for a report's rows.
 type LabelledRows = Vec<(f64, Vec<String>, Vec<String>)>;
 
-fn sorted(ids: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut ids: Vec<String> = ids.into_iter().collect();
-    ids.sort();
-    ids
-}
-
-/// The rows a sound producer must emit for `(id, threshold)` pairs: the
-/// opening sample at `0.0` — the limit just above zero — then one row per
-/// distinct positive threshold.
+/// The rows a sound producer must emit for `(id, threshold)` pairs given
+/// in grant order: the opening sample at `0.0` — the limit just above
+/// zero — then one row per distinct positive threshold.
 fn oracle_rows(namespace: &[(String, f64)]) -> LabelledRows {
     let mut levels: Vec<f64> = namespace.iter().map(|(_, t)| *t).collect();
     levels.sort_by(f64::total_cmp);
@@ -561,18 +555,16 @@ fn oracle_rows(namespace: &[(String, f64)]) -> LabelledRows {
         .map(|t| {
             (
                 t,
-                sorted(
-                    namespace
-                        .iter()
-                        .filter(|(_, x)| *x <= t)
-                        .map(|(id, _)| id.clone()),
-                ),
-                sorted(
-                    namespace
-                        .iter()
-                        .filter(|(_, x)| *x > t)
-                        .map(|(id, _)| id.clone()),
-                ),
+                namespace
+                    .iter()
+                    .filter(|(_, x)| *x <= t)
+                    .map(|(id, _)| id.clone())
+                    .collect(),
+                namespace
+                    .iter()
+                    .filter(|(_, x)| *x > t)
+                    .map(|(id, _)| id.clone())
+                    .collect(),
             )
         })
         .collect()
@@ -585,8 +577,8 @@ fn labelled_rows(report: &StabilityReport) -> LabelledRows {
         .map(|row| {
             (
                 row.trust_level.value(),
-                sorted(row.stable_capabilities.iter().cloned()),
-                sorted(row.unstable_capabilities.iter().cloned()),
+                row.stable_capabilities.clone(),
+                row.unstable_capabilities.clone(),
             )
         })
         .collect()
@@ -596,10 +588,13 @@ fn ids_of(namespace: &[(String, f64)]) -> Vec<&str> {
     namespace.iter().map(|(id, _)| id.as_str()).collect()
 }
 
-/// The raw walls a report must list for `grants`, as `(id, trust)` sorted
-/// by id: one per distinct granted capability whose class has nonzero
-/// dimension, at `codimension / (dimension − codimension)` — the ratio in
-/// the class's own dimension, which is what the `walls` field documents.
+/// The raw walls a report must list for `grants`, as `(id, trust)`: one
+/// per distinct granted capability whose class has nonzero dimension, at
+/// `codimension / (dimension − codimension)` — the ratio in the class's
+/// own dimension, which is what the `walls` field documents. Which walls
+/// there are is compared without regard to order — both sides sorted by id
+/// — and their order is asserted separately: ascending by trust, as the
+/// field documents.
 fn oracle_walls(grants: &[&str], classes: &[Class], dimension: usize) -> Vec<(String, f64)> {
     let mut ids: Vec<&str> = grants.to_vec();
     ids.sort_unstable();
@@ -666,6 +661,15 @@ fn check_report(
         sorted_walls(report),
         oracle_walls(grants, classes, dimension),
         "{what}: raw walls"
+    );
+    // … listed in ascending trust order; the order among walls at one
+    // trust level is not specified.
+    let trusts: Vec<f64> = report.walls.iter().map(|wall| wall.trust_level).collect();
+    assert!(
+        trusts
+            .windows(2)
+            .all(|pair| pair[0].total_cmp(&pair[1]) != std::cmp::Ordering::Greater),
+        "{what}: raw walls ascend by trust: {trusts:?}"
     );
 }
 
@@ -735,7 +739,9 @@ fn check(composition: &Composition) {
         .filter(|(id, _)| id != b_input)
         .cloned()
         .collect();
-    // The composed namespace is `A′ ∪ B′`, by id.
+    // The composed namespace is `A′ ∪ B′`, by id — A's retained grants in
+    // A's grant order, then B's in B's, which is also the order of the
+    // composed rows.
     let mut composed = side_a.clone();
     for (id, threshold) in &side_b {
         if !composed.iter().any(|(other, _)| other == id) {
@@ -800,16 +806,28 @@ fn check(composition: &Composition) {
     // 3. `stable_capabilities_at` names the stable ids, in grant order. It
     // answers a point query, where nothing is stable at exactly zero — the
     // opening row at `0.0` is the limit just above zero, not that query.
+    // It is asked at every row and at the floats adjacent to every positive
+    // row: a capability turns on at its threshold, not one ULP sooner.
     for (principal, grants) in [(&alice, a), (&bob, b)] {
-        for (trust, _, _) in oracle_rows(&namespace_of(grants)) {
-            let expected: Vec<String> = grants
+        let stable_at = |trust: f64| -> Vec<String> {
+            grants
                 .iter()
                 .filter(|id| trust > 0.0 && turn_on(id) <= trust)
                 .map(|id| (*id).to_string())
-                .collect();
+                .collect()
+        };
+        let mut queries: Vec<f64> = Vec::new();
+        for (trust, _, _) in oracle_rows(&namespace_of(grants)) {
+            queries.push(trust);
+            if trust > 0.0 {
+                queries.push(trust.next_down());
+                queries.push(trust.next_up());
+            }
+        }
+        for trust in queries {
             assert_eq!(
                 stable_capabilities_at(&acl, principal, TrustLevel::new(trust)).unwrap(),
-                expected,
+                stable_at(trust),
                 "{what}: stable at {trust}"
             );
         }

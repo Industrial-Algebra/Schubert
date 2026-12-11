@@ -85,7 +85,7 @@ pub struct StabilityBreakpoint {
     pub trust_level: TrustLevel,
     /// Capabilities whose threshold is met here, in grant order.
     pub stable_capabilities: Vec<String>,
-    /// The rest.
+    /// The rest, in grant order.
     pub unstable_capabilities: Vec<String>,
 }
 ```
