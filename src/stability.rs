@@ -5,7 +5,7 @@
 //!
 //! In geometric access control, capabilities have varying sensitivity to
 //! trust degradation: the higher a capability's codimension, the more trust
-//! it needs to be stable. The wall-crossing engine computes exactly where
+//! it needs to be stable. [`stability_threshold`] computes exactly where
 //! each capability turns on.
 //!
 //! # Mathematical Background
@@ -22,12 +22,23 @@
 //! ([`is_stable_at`]). Every threshold lies in the unit interval, so the
 //! identity class is stable at every positive trust, the point class from
 //! [`TrustLevel::FULL`] upward, and nothing is stable at exactly
-//! [`TrustLevel::NONE`]. A **wall** is the trust level where a
-//! capability's stability turns on.
+//! [`TrustLevel::NONE`].
+//!
+//! A capability turns on at its threshold. The **raw walls** that a
+//! [`StabilityReport`] also lists are another quantity, in another unit:
+//! the `amari_enumerative` wall-crossing engine places a class at
+//! `codim(λ) / dim(λ)` — a ratio in the class's own dimension, not the
+//! ambient one. On `Gr(2, 4)` the class `[1]` turns on at `1/4` and has
+//! its raw wall at `1/3`.
 //!
 //! The **phase diagram** is the piecewise-constant, non-decreasing function
-//! mapping trust levels to counts of stable capabilities. Its breakpoints
-//! are the distinct thresholds present in a namespace.
+//! mapping trust levels to counts of stable capabilities. It steps at the
+//! distinct thresholds present in a namespace. A report samples it at those
+//! thresholds and once more at `0.0`: that opening row is the limit just
+//! above zero trust — which says how many classes are stable at every
+//! positive trust, none being stable at exactly zero — and is not a step.
+//! A principal holding only the class `[1]` on `Gr(2, 4)` therefore gets
+//! two rows, at `0.0` and at `1/4`.
 //!
 //! # Additivity
 //!
@@ -180,7 +191,7 @@ pub fn stability_threshold(
 /// Stability under threshold semantics: does `trust` meet `threshold`?
 ///
 /// Stable iff trust is strictly positive and at least the threshold, so a
-/// capability is stable *from its threshold upward* (the wall itself
+/// capability is stable *from its threshold upward* (the threshold itself
 /// counts), the identity class is stable at every positive trust, and
 /// nothing is stable at exactly [`TrustLevel::NONE`].
 ///
@@ -198,7 +209,7 @@ pub fn stability_threshold(
 /// # fn main() -> schubert::Result<()> {
 /// let sign = stability_threshold((2, 4), &[1, 1])?; // codimension fraction 1/2
 /// assert!(!is_stable_at(TrustLevel::new(0.49), sign));
-/// assert!(is_stable_at(TrustLevel::new(0.5), sign)); // inclusive at the wall
+/// assert!(is_stable_at(TrustLevel::new(0.5), sign)); // inclusive at the threshold
 /// assert!(is_stable_at(TrustLevel::FULL, sign));
 /// assert!(!is_stable_at(TrustLevel::NONE, sign));
 /// # Ok(())
@@ -212,7 +223,7 @@ pub fn is_stable_at(trust: TrustLevel, threshold: TrustLevel) -> bool {
 /// A breakpoint in the stability phase diagram.
 ///
 /// At each breakpoint, the set of stable capabilities changes as
-/// one or more capabilities cross their stability wall.
+/// one or more capabilities reach their [threshold](stability_threshold).
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct StabilityBreakpoint {
@@ -226,8 +237,9 @@ pub struct StabilityBreakpoint {
 
 /// Complete stability analysis for a principal.
 ///
-/// Contains the phase diagram (breakpoints where stability changes),
-/// individual walls (per-capability transition points), and the total
+/// Contains the phase diagram (the rows where the stable set changes, plus
+/// the opening sample), the engine's raw walls (one per class — a different
+/// quantity from a threshold, see [`StabilityReport::walls`]), and the total
 /// number of capabilities analyzed.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -260,7 +272,7 @@ pub struct StabilityReport {
 ///
 /// Computes the wall-crossing phase diagram: at what trust levels do
 /// capabilities become unstable? Returns a [`StabilityReport`] with
-/// the full diagram and individual walls.
+/// the full diagram and the raw walls.
 ///
 /// # Example
 ///
@@ -280,8 +292,8 @@ pub struct StabilityReport {
 /// acl.grant(&alice, "write")?;
 ///
 /// let report = analyze_stability(&acl, &alice)?;
-/// // report.phase_diagram — trust levels where stability changes
-/// // report.walls — per-capability transition points
+/// // report.phase_diagram — the opening sample, then each trust level where stability changes
+/// // report.walls — the engine's raw walls, one per class
 /// # Ok::<(), schubert::SchubertError>(())
 /// ```
 ///
@@ -516,7 +528,14 @@ pub struct InterfaceCapabilities {
 /// combination of the constituents' retained-capability diagrams. This is the
 /// empirical form of the Kontsevich–Soibelman-type question (Roadmap #17):
 ///
-/// > Is the composed phase diagram `P_C` determined by `P_A` and `P_B`?
+/// > Given the interface consumed, is `P_C` the additive combination
+/// > `P_A′ + P_B′ − P_shared` of the labelled retained diagrams?
+///
+/// It is the *retained* diagrams, for the interface chosen, that determine
+/// `P_C` — not the constituents' standalone diagrams. The same two
+/// principals compose to a different `P_C` under a different interface,
+/// and the same pair of retained count diagrams composes to a different
+/// `P_C` according to which capabilities the two sides share.
 ///
 /// Under per-capability stability the relation is a theorem —
 /// inclusion–exclusion over the retained constituents — so `is_additive`
@@ -547,7 +566,8 @@ pub struct InterfaceCapabilities {
 /// acl.grant(&bob, "sign")?;
 ///
 /// let report = analyze_composed_stability(&acl, &alice, "handoff", &bob, "handoff")?;
-/// // C retains audit + sign. is_additive holds iff P_C is determined by P_A and P_B.
+/// // C retains audit + sign. `is_additive` holds iff the composed diagram
+/// // equals `A′ + B′ − shared` at every trust level compared.
 /// assert_eq!(report.phase_diagram_composed.total_capabilities, 2);
 /// assert_eq!(report.is_additive, report.non_additive_breakpoints.is_empty());
 /// # Ok::<(), schubert::SchubertError>(())

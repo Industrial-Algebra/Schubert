@@ -1633,6 +1633,13 @@ fn duplicate_interface_grant_leaves_no_retained_copy() {
 }
 ~~~~
 
+> `[CORRECTED 2026-12-11 — PR #61 review round 8]` The doc comment quoted
+> above overstates the old behaviour and is kept only as planned. Evaluated in
+> floating point, the window did not read the same at every positive trust
+> (on `Gr(2,4)` a sole `[1]` was unstable at `1e-20` and stable at `0.25`);
+> what it did was enforce no per-capability threshold. The shipped comment
+> says "one plateau" on ordinary inputs.
+
 ---
 
 ### NEW `tests/stability_batch_parity.rs` — full content
@@ -2372,6 +2379,12 @@ INSERT directly after the line `# Changelog` (and its blank line), before
   variant: a downstream exhaustive `match` needs the new arm — the compiler
   points at it, by design.
 ~~~~
+
+> `[CORRECTED 2026-12-11 — PR #61 review round 8]` The flat-diagram sentence
+> quoted above is kept only as planned; see the note on the
+> `defect_flat_diagram_phase_diagram_is_trust_dependent` doc comment. The
+> shipped CHANGELOG says the phase-window condition enforced no
+> per-capability threshold and gave one plateau on ordinary inputs.
 
 ---
 

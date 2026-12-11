@@ -453,8 +453,9 @@ Wallace/Dominic/Ijima 2026-08 build wave.
 carried no information — three stacked defects, each fixed and
 regression-pinned (`tests/stability_instrument_regression.rs`): the
 additivity test compared the engine's count on the composed namespace with
-the same count on the same namespace; the phase-window condition kept every
-positive-dimension class stable at every positive trust (one plateau); and
+the same count on the same namespace; the phase-window condition enforced
+no per-capability threshold, giving one plateau on ordinary inputs (not
+literally at every positive trust — it was evaluated in floating point); and
 breakpoint labels were a prefix of the grant list rather than the stable
 set. Under threshold semantics (stable at positive trust from `|λ| / (k·(n−k))`
 upward) the

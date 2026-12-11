@@ -14,9 +14,12 @@
     built from the constituents — `P_A′ + P_B′ − P_shared` — and checked
     against the composed diagram the call returns, at every trust level
     compared: the grid and each of that diagram's entries.
-  - **Phase diagrams were flat in trust.** The phase-window condition kept
-    every positive-dimension class stable at every positive trust. Counts now
-    follow **threshold semantics**: a capability is stable at positive trust
+  - **Phase diagrams were flat in trust.** The phase-window condition
+    enforced no per-capability threshold: on ordinary inputs it held every
+    positive-dimension class stable across the positive range — one plateau,
+    though not at literally every positive trust, the window being evaluated
+    in floating point. Counts now follow **threshold semantics**: a
+    capability is stable at positive trust
     from `|λ| / (k·(n−k))` upward (inclusive). `stability_threshold` returns
     `InvalidGrassmannian` unless `k·(n−k)` fits in a `usize` and is at most
     2^53 — a conservative bound guaranteeing both operands of the division

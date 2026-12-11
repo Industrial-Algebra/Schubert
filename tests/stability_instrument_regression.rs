@@ -501,36 +501,113 @@ fn a_populated_opening_row_survives_the_verdict() {
     assert!(report.non_additive_breakpoints.is_empty());
 }
 
-/// The classes a generated family of compositions is built from, on
-/// Gr(2,5): every threshold from the identity class to the point class, and
-/// two capabilities that share one (`mid` and `twin`).
-const FAMILY: &[(&str, &[usize])] = &[
-    ("unit", &[]),      // 0
-    ("low", &[1]),      // 1/6
-    ("mid", &[2]),      // 2/6
-    ("twin", &[1, 1]),  // 2/6 — `mid`'s threshold, another capability
-    ("deep", &[2, 1]),  // 3/6
-    ("point", &[3, 3]), // 6/6
-];
+/// One registered class and the codimension of its partition. The oracle
+/// derives its threshold itself — `codimension / (k · (n − k))` — so no
+/// expected value is ever read back from the code under test.
+#[derive(Clone, Copy)]
+struct Class {
+    id: &'static str,
+    partition: &'static [usize],
+    codimension: usize,
+}
 
-/// Check one composition end to end against an oracle computed here:
-/// the rows a sound diagram must have, and inclusion–exclusion over the
-/// retained capabilities — never the crate's own counting.
-fn check_composition(
+const fn class(id: &'static str, partition: &'static [usize], codimension: usize) -> Class {
+    Class {
+        id,
+        partition,
+        codimension,
+    }
+}
+
+/// A composition to check: two principals, what each is granted (in grant
+/// order), and the capability each side consumes.
+struct Composition {
+    what: String,
     grassmannian: (usize, usize),
-    classes: &[(&str, &[usize])],
-    a: &[&str],
-    b: &[&str],
-    interface: &str,
-    what: &str,
-) {
-    let mut acl = AccessController::new(grassmannian.0, grassmannian.1).unwrap();
-    for (id, partition) in classes {
-        let (id, partition): (&str, &[usize]) = (*id, *partition);
+    classes: Vec<Class>,
+    a: Vec<&'static str>,
+    b: Vec<&'static str>,
+    a_output: &'static str,
+    b_input: &'static str,
+}
+
+/// A diagram as the oracle states it: at each trust level, the ids stable
+/// there and the ids not. Each set is sorted — no order is promised for
+/// these lists, only their membership.
+type LabelledRows = Vec<(f64, Vec<String>, Vec<String>)>;
+
+fn sorted(ids: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut ids: Vec<String> = ids.into_iter().collect();
+    ids.sort();
+    ids
+}
+
+/// The rows a sound producer must emit for `(id, threshold)` pairs: the
+/// opening sample at `0.0` — the limit just above zero — then one row per
+/// distinct positive threshold.
+fn oracle_rows(namespace: &[(String, f64)]) -> LabelledRows {
+    let mut levels: Vec<f64> = namespace.iter().map(|(_, t)| *t).collect();
+    levels.sort_by(f64::total_cmp);
+    levels.dedup();
+    if levels.first().is_none_or(|t| *t > 0.0) {
+        levels.insert(0, 0.0);
+    }
+    levels
+        .into_iter()
+        .map(|t| {
+            (
+                t,
+                sorted(
+                    namespace
+                        .iter()
+                        .filter(|(_, x)| *x <= t)
+                        .map(|(id, _)| id.clone()),
+                ),
+                sorted(
+                    namespace
+                        .iter()
+                        .filter(|(_, x)| *x > t)
+                        .map(|(id, _)| id.clone()),
+                ),
+            )
+        })
+        .collect()
+}
+
+fn labelled_rows(report: &StabilityReport) -> LabelledRows {
+    report
+        .phase_diagram
+        .iter()
+        .map(|row| {
+            (
+                row.trust_level.value(),
+                sorted(row.stable_capabilities.iter().cloned()),
+                sorted(row.unstable_capabilities.iter().cloned()),
+            )
+        })
+        .collect()
+}
+
+/// Check one composition end to end against an oracle computed here.
+fn check(composition: &Composition) {
+    let Composition {
+        what,
+        grassmannian,
+        classes,
+        a,
+        b,
+        a_output,
+        b_input,
+    } = composition;
+    let (k, n) = *grassmannian;
+    let dimension = k * (n - k);
+
+    let mut acl = AccessController::new(k, n).unwrap();
+    for class in classes {
         acl.register_capability(Capability::new(
-            CapabilityId::new(id).unwrap(),
-            id,
-            partition.to_vec(),
+            CapabilityId::new(class.id).unwrap(),
+            class.id,
+            class.partition.to_vec(),
             CapabilityKind::ReadLike,
         ))
         .unwrap();
@@ -538,83 +615,99 @@ fn check_composition(
     let alice = holder(&mut acl, "alice", a).unwrap();
     let bob = holder(&mut acl, "bob", b).unwrap();
 
-    // The oracle: thresholds straight from the public constructor, and
-    // what each side retains.
-    let thresholds: Vec<(&str, TrustLevel)> = classes
-        .iter()
-        .map(|(id, partition)| (*id, stability_threshold(grassmannian, partition).unwrap()))
-        .collect();
-    let retained = |caps: &[&str]| -> Vec<(String, TrustLevel)> {
-        caps.iter()
-            .filter(|id| **id != interface)
+    // The oracle: each held class turns on at `codimension / dimension`.
+    let namespace_of = |grants: &[&str]| -> Vec<(String, f64)> {
+        grants
+            .iter()
             .map(|id| {
+                let class = classes.iter().find(|class| class.id == *id).unwrap();
                 (
-                    (*id).to_string(),
-                    thresholds.iter().find(|(cid, _)| *cid == *id).unwrap().1,
+                    class.id.to_string(),
+                    class.codimension as f64 / dimension as f64,
                 )
             })
             .collect()
     };
-    let side_a = retained(a);
-    let side_b = retained(b);
-    // The composed namespace is `A′ ∪ B′`, by capability id.
-    let mut composed: Vec<(String, TrustLevel)> = side_a.clone();
+    let all_a = namespace_of(a);
+    let all_b = namespace_of(b);
+    // Each side's interface capability is consumed: A loses its output, B
+    // its input.
+    let side_a: Vec<(String, f64)> = all_a
+        .iter()
+        .filter(|(id, _)| id != a_output)
+        .cloned()
+        .collect();
+    let side_b: Vec<(String, f64)> = all_b
+        .iter()
+        .filter(|(id, _)| id != b_input)
+        .cloned()
+        .collect();
+    // The composed namespace is `A′ ∪ B′`, by id.
+    let mut composed = side_a.clone();
     for (id, threshold) in &side_b {
         if !composed.iter().any(|(other, _)| other == id) {
             composed.push((id.clone(), *threshold));
         }
     }
-    let shared: Vec<(String, TrustLevel)> = side_a
+    let shared: Vec<(String, f64)> = side_a
         .iter()
         .filter(|(id, _)| side_b.iter().any(|(other, _)| other == id))
         .cloned()
         .collect();
-    let met = |side: &[(String, TrustLevel)], trust: f64| {
-        side.iter().filter(|(_, t)| t.value() <= trust).count()
+    let met = |namespace: &[(String, f64)], trust: f64| {
+        namespace.iter().filter(|(_, t)| *t <= trust).count()
     };
 
-    let report = analyze_composed_stability(&acl, &alice, interface, &bob, interface).unwrap();
-    let d = decompose_composed_stability(&acl, &alice, interface, &bob, interface).unwrap();
+    let report = analyze_composed_stability(&acl, &alice, a_output, &bob, b_input).unwrap();
+    let decomposition =
+        decompose_composed_stability(&acl, &alice, a_output, &bob, b_input).unwrap();
 
-    // The returned rows are exactly a sound diagram's …
-    let composed_thresholds: Vec<TrustLevel> = composed.iter().map(|(_, t)| *t).collect();
-    let oracle_rows = sound_rows(&composed_thresholds);
-    let summary: Vec<(f64, usize)> = report
-        .phase_diagram_composed
-        .phase_diagram
-        .iter()
-        .map(|row| (row.trust_level.value(), row.stable_capabilities.len()))
-        .collect();
-    assert_eq!(summary, oracle_rows, "{what}: returned rows");
+    // 1. Exact labelled rows, in every diagram the call returns.
+    assert_eq!(
+        labelled_rows(&report.phase_diagram_a),
+        oracle_rows(&all_a),
+        "{what}: A's rows"
+    );
+    assert_eq!(
+        labelled_rows(&report.phase_diagram_b),
+        oracle_rows(&all_b),
+        "{what}: B's rows"
+    );
+    let composed_rows = oracle_rows(&composed);
+    assert_eq!(
+        labelled_rows(&report.phase_diagram_composed),
+        composed_rows,
+        "{what}: composed rows"
+    );
     assert_eq!(
         report.phase_diagram_composed.total_capabilities,
         composed.len(),
         "{what}: total capabilities"
     );
 
-    // … the counts are read off those rows at every compared level, and
-    // agree with the oracle and with inclusion–exclusion …
-    let levels: Vec<f64> = oracle_rows.iter().map(|(trust, _)| *trust).collect();
-    assert_eq!(
-        d.trust_levels.iter().map(|t| t.value()).collect::<Vec<_>>(),
-        levels,
-        "{what}: compared levels"
-    );
-    for (i, trust) in d.trust_levels.iter().enumerate() {
+    // 2. The counts are read off those rows at every compared level …
+    let levels: Vec<f64> = composed_rows.iter().map(|(trust, _, _)| *trust).collect();
+    assert_eq!(trusts_of(&decomposition), levels, "{what}: compared levels");
+    for (i, trust) in decomposition.trust_levels.iter().enumerate() {
         let t = trust.value();
         assert_eq!(
             rows_in_force(&report.phase_diagram_composed, *trust),
-            d.composed[i],
+            decomposition.composed[i],
             "{what}: in force at {t}"
         );
-        assert_eq!(d.composed[i], met(&composed, t), "{what}: measured at {t}");
         assert_eq!(
-            d.predicted[i],
+            decomposition.composed[i],
+            met(&composed, t),
+            "{what}: measured at {t}"
+        );
+        // 3. … the prediction is inclusion–exclusion …
+        assert_eq!(
+            decomposition.predicted[i],
             met(&side_a, t) + met(&side_b, t) - met(&shared, t),
             "{what}: predicted at {t}"
         );
     }
-    // … including strictly between rows, where nothing else had looked.
+    // … and the rows hold strictly between levels as well …
     for pair in levels.windows(2) {
         let t = (pair[0] + pair[1]) / 2.0;
         assert_eq!(
@@ -623,6 +716,7 @@ fn check_composition(
             "{what}: in force at {t}"
         );
     }
+    // 4. … and the two sides of the law agree.
     assert!(report.is_additive, "{what}: verdict");
     assert!(
         report.non_additive_breakpoints.is_empty(),
@@ -630,41 +724,194 @@ fn check_composition(
     );
 }
 
-/// Review round 7: two more shape-specific filters — one clearing a diagram
+/// The classes the same-interface family is built from, on Gr(2,5). Both
+/// sides consume `hand`; each of these six is then retained by A only, by B
+/// only, by both, or by neither. Thresholds 0, 1/6, 2/6 (twice), 3/6 and
+/// 6/6 — 4/6 and 5/6 belong to the second family.
+const FAMILY: &[Class] = &[
+    class("unit", &[], 0),
+    class("low", &[1], 1),
+    class("mid", &[2], 2),
+    class("twin", &[1, 1], 2), // `mid`'s threshold, another capability
+    class("deep", &[2, 1], 3),
+    class("point", &[3, 3], 6),
+];
+
+/// Review round 7: two shape-specific filters — one clearing a diagram
 /// made of the identity class alone, one dropping every step below 1/4 —
 /// compiled and passed every fixture. So not another fixture: every
 /// composition of a family, each checked against an oracle computed here.
-/// Each class is retained by A only, by B only, by both, or by neither —
 /// `4^6` compositions, covering every staircase these thresholds can form,
 /// with and without overlap between the sides.
 #[test]
 fn every_composition_of_a_family_matches_an_independent_oracle() {
-    let mut classes: Vec<(&str, &[usize])> = vec![("hand", &[1])];
+    let mut classes = vec![class("hand", &[1], 1)];
     classes.extend(FAMILY.iter().copied());
 
     for assignment in 0..4usize.pow(FAMILY.len() as u32) {
+        // Two bits per class: held by A, held by B.
         let mut code = assignment;
-        let mut a: Vec<&str> = vec!["hand"];
-        let mut b: Vec<&str> = vec!["hand"];
-        for (id, _) in FAMILY {
-            match code % 4 {
-                1 => a.push(id),
-                2 => b.push(id),
-                3 => {
-                    a.push(id);
-                    b.push(id);
-                }
-                _ => {}
+        let (mut a, mut b) = (vec!["hand"], vec!["hand"]);
+        for class in FAMILY {
+            if code & 1 == 1 {
+                a.push(class.id);
             }
-            code /= 4;
+            if code & 2 == 2 {
+                b.push(class.id);
+            }
+            code >>= 2;
         }
-        check_composition(
-            (2, 5),
-            &classes,
-            &a,
-            &b,
-            "hand",
-            &format!("assignment {assignment}"),
+        check(&Composition {
+            what: format!("same-interface family, assignment {assignment}"),
+            grassmannian: (2, 5),
+            classes: classes.clone(),
+            a,
+            b,
+            a_output: "hand",
+            b_input: "hand",
+        });
+    }
+}
+
+/// A space of the second family: the Grassmannian, the classes both sides
+/// always hold, and the pool its compositions are drawn from.
+struct Space {
+    grassmannian: (usize, usize),
+    pinned: Vec<Class>,
+    pool: Vec<Class>,
+}
+
+/// Review round 8: the first family only ever consumed the same id on both
+/// sides, on one Grassmannian, with at most six retained classes — and
+/// mutants keyed to a shape outside that survived. So the interface ids
+/// differ (`out` consumed from A, `in` from B; either side may also hold,
+/// and so retain, the other's); four spaces give thresholds with
+/// denominators 4, 6, 7 and 12, most of them values `f32` cannot carry;
+/// and a composition on Gr(1, 8) retains up to eight classes. Pinned
+/// classes are shared by construction, so every overlap term is exercised.
+fn spaces() -> Vec<Space> {
+    vec![
+        Space {
+            grassmannian: (2, 4),
+            pinned: vec![],
+            pool: vec![
+                class("unit", &[], 0),
+                class("wide", &[2], 2),
+                class("twin", &[1, 1], 2),
+                class("deep", &[2, 1], 3),
+                class("point", &[2, 2], 4),
+            ],
+        },
+        Space {
+            grassmannian: (2, 5),
+            pinned: vec![class("high", &[3, 1], 4), class("top", &[3, 2], 5)],
+            pool: vec![
+                class("unit", &[], 0),
+                class("twin", &[1, 1], 2),
+                class("deep", &[2, 1], 3),
+                class("point", &[3, 3], 6),
+            ],
+        },
+        Space {
+            grassmannian: (1, 8),
+            pinned: vec![
+                class("f2", &[2], 2),
+                class("f4", &[4], 4),
+                class("f6", &[6], 6),
+                class("f7", &[7], 7),
+            ],
+            pool: vec![class("c3", &[3], 3), class("c5", &[5], 5)],
+        },
+        Space {
+            grassmannian: (3, 7),
+            pinned: vec![],
+            pool: vec![
+                class("one", &[1], 1),
+                class("five", &[4, 1], 5),
+                class("half", &[3, 3], 6),
+                class("seven", &[4, 3], 7),
+                class("eleven", &[4, 4, 3], 11),
+            ],
+        },
+    ]
+}
+
+/// Every composition of the second family against the same oracle. For each
+/// space, A always holds `out` and B always holds `in`, both hold the
+/// pinned classes; two further bits say whether A also holds `in` and B
+/// also holds `out`; then two bits per pooled class, as in the first
+/// family.
+#[test]
+fn distinct_interfaces_and_other_spaces_match_an_independent_oracle() {
+    for space in spaces() {
+        let (k, n) = space.grassmannian;
+        let mut classes = vec![class("out", &[1], 1), class("in", &[1], 1)];
+        classes.extend(space.pinned.iter().copied());
+        classes.extend(space.pool.iter().copied());
+
+        for configuration in 0..4 * 4usize.pow(space.pool.len() as u32) {
+            let mut code = configuration;
+            let (mut a, mut b) = (vec!["out"], vec!["in"]);
+            if code & 1 == 1 {
+                a.push("in");
+            }
+            if code & 2 == 2 {
+                b.push("out");
+            }
+            code >>= 2;
+            for class in &space.pinned {
+                a.push(class.id);
+                b.push(class.id);
+            }
+            for class in &space.pool {
+                if code & 1 == 1 {
+                    a.push(class.id);
+                }
+                if code & 2 == 2 {
+                    b.push(class.id);
+                }
+                code >>= 2;
+            }
+            check(&Composition {
+                what: format!("Gr({k},{n}), distinct interfaces, configuration {configuration}"),
+                grassmannian: space.grassmannian,
+                classes: classes.clone(),
+                a,
+                b,
+                a_output: "out",
+                b_input: "in",
+            });
+        }
+    }
+}
+
+/// Review round 8: rounding a threshold through `f32` inside
+/// `stability_threshold` passed every test, because each expected value was
+/// read back from that same function. These expectations are fractions, each
+/// at a value `f32` cannot carry, compared bit for bit.
+#[test]
+fn stability_threshold_is_exact_where_f32_is_not() {
+    let cases: [((usize, usize), &[usize], f64); 8] = [
+        ((2, 5), &[1], 1.0 / 6.0),
+        ((2, 5), &[3, 2], 5.0 / 6.0),
+        ((1, 8), &[1], 1.0 / 7.0),
+        ((1, 8), &[3], 3.0 / 7.0),
+        ((3, 7), &[1], 1.0 / 12.0),
+        ((3, 7), &[4, 3], 7.0 / 12.0),
+        ((1, 4), &[1], 1.0 / 3.0),
+        ((1, 6), &[1], 1.0 / 5.0),
+    ];
+    for ((k, n), partition, expected) in cases {
+        let got = stability_threshold((k, n), partition).unwrap().value();
+        assert_ne!(
+            ((expected as f32) as f64).to_bits(),
+            expected.to_bits(),
+            "the fixture {expected} must be a value f32 cannot carry"
+        );
+        assert_eq!(
+            got.to_bits(),
+            expected.to_bits(),
+            "threshold of {partition:?} on Gr({k}, {n})"
         );
     }
 }
@@ -722,9 +969,10 @@ fn defect_positional_labels_report_labels_follow_the_class() {
     assert_eq!(report.total_capabilities, 3);
 }
 
-/// Pre-0.6.0 defect: under the phase-window condition every class with
-/// positive dimension was stable at every positive trust — one plateau.
-/// Threshold semantics makes the diagram a staircase.
+/// Pre-0.6.0 defect: under the phase-window condition no per-capability
+/// threshold was enforced — on ordinary inputs one plateau, every class of
+/// positive dimension stable together across the positive range. Threshold
+/// semantics makes the diagram a staircase.
 #[test]
 fn defect_flat_diagram_phase_diagram_is_trust_dependent() {
     let mut acl = controller(&[("read", &[1]), ("sign", &[1, 1]), ("deep", &[2, 1])]).unwrap();
