@@ -142,19 +142,44 @@ fn in_force(report: &schubert::stability::StabilityReport, trust: f64) -> &[Stri
 }
 
 /// The claim, checked: the decomposition is this report's — its trust
-/// levels are the report's composed rows, and at each its measured count
+/// levels span the union of all three diagrams, and at each its measured count
 /// is what those rows hold — and its verdict is the report's, deviations
 /// included, level for level.
 fn agrees(report: &ComposedStabilityReport, decomposition: &AdditiveDecomposition) -> bool {
+    let mut grid = vec![0.0];
+    grid.extend(
+        report
+            .phase_diagram_composed
+            .phase_diagram
+            .iter()
+            .map(|row| row.trust_level.value()),
+    );
+    // The constituent reports include the consumed interface. Only transitions
+    // in the retained views A′ and B′ supply comparison levels.
+    for (side, consumed) in [
+        (&report.phase_diagram_a, &report.interface.output),
+        (&report.phase_diagram_b, &report.interface.input),
+    ] {
+        let mut previous: &[String] = &[];
+        for row in &side.phase_diagram {
+            if row
+                .stable_capabilities
+                .iter()
+                .filter(|id| *id != consumed)
+                .ne(previous.iter().filter(|id| *id != consumed))
+            {
+                grid.push(row.trust_level.value());
+            }
+            previous = &row.stable_capabilities;
+        }
+    }
+    grid.sort_by(f64::total_cmp);
+    grid.dedup();
     let levels_match = decomposition
         .trust_levels
         .iter()
         .map(|t| t.value())
-        .eq(report
-            .phase_diagram_composed
-            .phase_diagram
-            .iter()
-            .map(|row| row.trust_level.value()));
+        .eq(grid);
     let d = decomposition;
     if [
         &d.retained_a,
@@ -215,14 +240,12 @@ fn main() -> schubert::Result<()> {
     println!("Wall-crossing composition probe — Roadmap #17 (Gr(2,4))");
     println!("{}", "=".repeat(64));
 
-    let mut any_deviating = false;
     for (i, case) in cases().iter().enumerate() {
         let (report, decomposition) = run(case)?;
 
         let verdict = if report.is_additive {
             "ADDITIVE (P_C = P_A' + P_B' - P_shared)"
         } else {
-            any_deviating = true;
             "NON-ADDITIVE (implementation defect — see breakpoints)"
         };
         println!(
@@ -258,20 +281,21 @@ fn main() -> schubert::Result<()> {
             println!("\nRESULT: DEFECT — {reason}.");
             return Err(SchubertError::Generic(reason));
         }
+        if !report.is_additive {
+            let reason = format!(
+                "{}: additivity theorem failed at trust levels {:?}",
+                case.label, report.non_additive_breakpoints
+            );
+            println!("\nRESULT: DEFECT — {reason}.");
+            return Err(SchubertError::Generic(reason));
+        }
     }
 
     println!("\n{}", "-".repeat(64));
-    if any_deviating {
-        println!("RESULT: non-additivity detected — under per-capability stability");
-        println!("this is an implementation defect. Report the breakpoints above.");
-    } else {
-        println!("RESULT: all compositions additive — under per-capability stability");
-        println!("this is inclusion–exclusion (a theorem). Each verdict was checked against");
-        println!("its own decomposition here: predicted equals composed, nothing deviates.");
-        println!(
-            "Emergence would need an interaction-aware law; test one with deviating_against()."
-        );
-    }
+    println!("RESULT: all compositions additive — under per-capability stability");
+    println!("this is inclusion–exclusion (a theorem). Each verdict was checked against");
+    println!("its own decomposition here: predicted equals composed, nothing deviates.");
+    println!("Emergence would need an interaction-aware law; test one with deviating_against().");
 
     Ok(())
 }
@@ -335,6 +359,26 @@ mod tests {
         report.non_additive_breakpoints = vec![TrustLevel::new(1.0)];
         d.deviating = report.non_additive_breakpoints.clone();
         assert!(!agrees(&report, &d));
+    }
+
+    #[test]
+    fn missing_composed_row_agrees_on_non_additivity() {
+        let (mut report, mut d) = run(&cases()[0]).expect("case");
+        let i = d
+            .trust_levels
+            .iter()
+            .position(|t| t.value() == 0.75)
+            .expect("constituent level");
+        report
+            .phase_diagram_composed
+            .phase_diagram
+            .retain(|row| row.trust_level.value() != 0.75);
+        d.composed[i] = d.composed[i - 1];
+        assert_ne!(d.composed[i], d.predicted[i]);
+        report.is_additive = false;
+        report.non_additive_breakpoints = vec![TrustLevel::new(0.75)];
+        d.deviating = report.non_additive_breakpoints.clone();
+        assert!(agrees(&report, &d));
     }
 
     /// Measured counts must be what the report's rows hold.

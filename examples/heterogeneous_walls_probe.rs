@@ -172,26 +172,42 @@ fn classify(pre: &ComposedStabilityReport, post: &ComposedStabilityReport) -> Ou
     Outcome::Superposed
 }
 
+#[derive(Debug)]
+struct ExpiredEntitlement {
+    principal: PrincipalId,
+    capability: CapabilityId,
+    partition: Vec<usize>,
+}
+
 fn classify_expiry(
-    expired: &CapabilityId,
+    expired: &ExpiredEntitlement,
     pre: &ComposedStabilityReport,
     post: &ComposedStabilityReport,
 ) -> Outcome {
-    if expired.as_str() != EXPIRING {
+    if expired.principal.as_str() != "wall-a"
+        || expired.capability.as_str() != EXPIRING
+        || expired.partition != [2]
+    {
         return Outcome::Defect(format!(
-            "the verified grant expired for {expired}, not {EXPIRING}"
+            "the verified entitlement was {expired:?}, not (wall-a, {EXPIRING}, [2])"
         ));
     }
     classify(pre, post)
 }
 
-/// Return the capability from the token whose expiry was verified.
-fn time_wall(id: &str) -> schubert::Result<CapabilityId> {
+/// Return the signed entitlement from the token whose expiry was verified.
+fn time_wall(
+    principal: &str,
+    id: &str,
+    partition: Vec<usize>,
+) -> schubert::Result<ExpiredEntitlement> {
     let issuer = CapabilityIssuer::generate();
     let verifier = GrantVerifier::new(issuer.public_key())?;
-    let pa = PrincipalId::new("wall-a")?;
-
-    let grant = issuer.issue_grant_with_expiry(pa, &[(CapabilityId::new(id)?, vec![2])], 1000)?;
+    let grant = issuer.issue_grant_with_expiry(
+        PrincipalId::new(principal)?,
+        &[(CapabilityId::new(id)?, partition)],
+        1000,
+    )?;
 
     let [entry] = grant.capabilities.as_slice() else {
         return Err(SchubertError::Generic(
@@ -209,12 +225,16 @@ fn time_wall(id: &str) -> schubert::Result<CapabilityId> {
         matches!(expired, Err(SchubertError::GrantExpired { .. })),
         "verify_at is inclusive: now >= expires_at kills the grant"
     );
-    Ok(signed.clone())
+    Ok(ExpiredEntitlement {
+        principal: grant.principal,
+        capability: signed.clone(),
+        partition: entry.partition.clone(),
+    })
 }
 
 #[cfg(not(test))]
 fn main() -> schubert::Result<()> {
-    let expired = time_wall(EXPIRING)?;
+    let expired = time_wall("wall-a", EXPIRING, vec![2])?;
 
     let (report_pre, report_post) = probe()?;
 
@@ -259,7 +279,27 @@ mod tests {
 
     #[test]
     fn signing_the_survivor_is_a_defect() {
-        let expired = time_wall(PERMANENT).expect("expiry");
+        let expired = time_wall("wall-a", PERMANENT, vec![2]).expect("expiry");
+        let (pre, post) = probe().expect("scenario");
+        assert!(matches!(
+            classify_expiry(&expired, &pre, &post),
+            Outcome::Defect(_)
+        ));
+    }
+
+    #[test]
+    fn signing_the_wrong_principal_is_a_defect() {
+        let expired = time_wall("wall-b", EXPIRING, vec![2]).expect("expiry");
+        let (pre, post) = probe().expect("scenario");
+        assert!(matches!(
+            classify_expiry(&expired, &pre, &post),
+            Outcome::Defect(_)
+        ));
+    }
+
+    #[test]
+    fn signing_the_wrong_partition_is_a_defect() {
+        let expired = time_wall("wall-a", EXPIRING, vec![1]).expect("expiry");
         let (pre, post) = probe().expect("scenario");
         assert!(matches!(
             classify_expiry(&expired, &pre, &post),
@@ -271,7 +311,7 @@ mod tests {
     #[test]
     fn the_scenario_superposes() {
         let (pre, post) = probe().expect("scenario");
-        let expired = time_wall(EXPIRING).expect("expiry");
+        let expired = time_wall("wall-a", EXPIRING, vec![2]).expect("expiry");
         assert_eq!(classify_expiry(&expired, &pre, &post), Outcome::Superposed);
     }
 
