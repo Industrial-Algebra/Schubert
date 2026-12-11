@@ -2485,3 +2485,14 @@ something to fix by editing a test.
   types, the "Trust Sensitivity by Kind" section of `trust.md`.
 - `README.md` release-notes text for v0.5.0 (historical; the CHANGELOG
   entry above carries the correction).
+
+> `[SCOPE ADDITION 2026-12-11 — operator decision, PR #61 review round 9]`
+> One further pre-existing `compose` defect is fixed **in this PR**, unlike
+> the overflow above. `compose` passed each interface's position in its
+> principal's grant list where amari's `composition_multiplicity` indexes the
+> lists of *marked* outputs and inputs — one entry each — so `multiplicity`
+> read 0 whenever an interface was not its principal's first grant. This
+> repair adds `composition_multiplicity` to two public types, which is why
+> it ships with that one-line fix and a regression test
+> (`multiplicity_does_not_depend_on_grant_order`) rather than publishing a
+> known-wrong value. Everything else in this list stands.

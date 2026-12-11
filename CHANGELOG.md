@@ -40,6 +40,14 @@
   stability analysis then underflowed inside the engine. Every analysis
   path — single, composed, batch — now returns `InvalidPartition`. The
   registry itself still accepts such a class — a separate fix.
+- **`compose` reported a degree of 0 for most compositions.** The position of
+  each interface capability in its principal's grant list was passed to
+  amari's `composition_multiplicity`, which indexes the lists of *marked*
+  outputs and inputs — one entry each. `CompositionResult.multiplicity`
+  therefore read 0 whenever an interface was not the first capability
+  granted to its principal, including every self-composition at distinct
+  interfaces. The degree is a property of the two interface classes and no
+  longer depends on grant order.
 
 ### Changed
 

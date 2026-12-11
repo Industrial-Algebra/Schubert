@@ -519,8 +519,9 @@ const fn class(id: &'static str, partition: &'static [usize], codimension: usize
     }
 }
 
-/// A composition to check: two principals, what each is granted (in grant
-/// order), and the capability each side consumes.
+/// A composition to check: what each side is granted (in grant order), the
+/// capability each side consumes, and whether one principal stands on both
+/// sides.
 struct Composition {
     what: String,
     grassmannian: (usize, usize),
@@ -529,6 +530,9 @@ struct Composition {
     b: Vec<&'static str>,
     a_output: &'static str,
     b_input: &'static str,
+    /// One principal is composed with itself: `a` and `b` are then the same
+    /// grants.
+    solo: bool,
 }
 
 /// A diagram as the oracle states it: at each trust level, the ids stable
@@ -588,7 +592,85 @@ fn labelled_rows(report: &StabilityReport) -> LabelledRows {
         .collect()
 }
 
-/// Check one composition end to end against an oracle computed here.
+fn ids_of(namespace: &[(String, f64)]) -> Vec<&str> {
+    namespace.iter().map(|(id, _)| id.as_str()).collect()
+}
+
+/// The raw walls a report must list for `grants`, as `(id, trust)` sorted
+/// by id: one per distinct granted capability whose class has nonzero
+/// dimension, at `codimension / (dimension − codimension)` — the ratio in
+/// the class's own dimension, which is what the `walls` field documents.
+fn oracle_walls(grants: &[&str], classes: &[Class], dimension: usize) -> Vec<(String, f64)> {
+    let mut ids: Vec<&str> = grants.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter()
+        .filter_map(|id| {
+            let codimension = classes
+                .iter()
+                .find(|class| class.id == id)
+                .unwrap()
+                .codimension;
+            (codimension < dimension).then(|| {
+                (
+                    id.to_string(),
+                    codimension as f64 / (dimension - codimension) as f64,
+                )
+            })
+        })
+        .collect()
+}
+
+fn sorted_walls(report: &StabilityReport) -> Vec<(String, f64)> {
+    let mut walls: Vec<(String, f64)> = report
+        .walls
+        .iter()
+        .map(|wall| (wall.destabilized_class.to_string(), wall.trust_level))
+        .collect();
+    walls.sort_by(|x, y| x.0.cmp(&y.0));
+    walls
+}
+
+/// Every field of a single-principal report against the oracle.
+fn check_report(
+    what: &str,
+    report: &StabilityReport,
+    principal: &PrincipalId,
+    grants: &[&str],
+    classes: &[Class],
+    dimension: usize,
+) {
+    assert_eq!(report.principal, *principal, "{what}: principal");
+    assert_eq!(
+        report.total_capabilities,
+        grants.len(),
+        "{what}: total capabilities"
+    );
+    let namespace: Vec<(String, f64)> = grants
+        .iter()
+        .map(|id| {
+            let codimension = classes
+                .iter()
+                .find(|class| class.id == *id)
+                .unwrap()
+                .codimension;
+            ((*id).to_string(), codimension as f64 / dimension as f64)
+        })
+        .collect();
+    assert_eq!(
+        labelled_rows(report),
+        oracle_rows(&namespace),
+        "{what}: rows"
+    );
+    assert_eq!(
+        sorted_walls(report),
+        oracle_walls(grants, classes, dimension),
+        "{what}: raw walls"
+    );
+}
+
+/// Check one composition end to end against an oracle computed here:
+/// every field of every value the two calls return.
 fn check(composition: &Composition) {
     let Composition {
         what,
@@ -598,6 +680,7 @@ fn check(composition: &Composition) {
         b,
         a_output,
         b_input,
+        solo,
     } = composition;
     let (k, n) = *grassmannian;
     let dimension = k * (n - k);
@@ -612,20 +695,30 @@ fn check(composition: &Composition) {
         ))
         .unwrap();
     }
-    let alice = holder(&mut acl, "alice", a).unwrap();
-    let bob = holder(&mut acl, "bob", b).unwrap();
+    let (alice, bob) = if *solo {
+        assert_eq!(a, b, "{what}: one principal has one grant list");
+        let one = holder(&mut acl, "solo", a).unwrap();
+        (one.clone(), one)
+    } else {
+        (
+            holder(&mut acl, "alice", a).unwrap(),
+            holder(&mut acl, "bob", b).unwrap(),
+        )
+    };
 
     // The oracle: each held class turns on at `codimension / dimension`.
+    let turn_on = |id: &str| {
+        classes
+            .iter()
+            .find(|class| class.id == id)
+            .unwrap()
+            .codimension as f64
+            / dimension as f64
+    };
     let namespace_of = |grants: &[&str]| -> Vec<(String, f64)> {
         grants
             .iter()
-            .map(|id| {
-                let class = classes.iter().find(|class| class.id == *id).unwrap();
-                (
-                    class.id.to_string(),
-                    class.codimension as f64 / dimension as f64,
-                )
-            })
+            .map(|id| ((*id).to_string(), turn_on(id)))
             .collect()
     };
     let all_a = namespace_of(a);
@@ -659,68 +752,136 @@ fn check(composition: &Composition) {
     };
 
     let report = analyze_composed_stability(&acl, &alice, a_output, &bob, b_input).unwrap();
-    let decomposition =
-        decompose_composed_stability(&acl, &alice, a_output, &bob, b_input).unwrap();
+    let d = decompose_composed_stability(&acl, &alice, a_output, &bob, b_input).unwrap();
 
-    // 1. Exact labelled rows, in every diagram the call returns.
+    // 1. Which principals, which interface, what degree.
+    assert_eq!(report.principal_a, alice, "{what}: principal A");
+    assert_eq!(report.principal_b, bob, "{what}: principal B");
     assert_eq!(
-        labelled_rows(&report.phase_diagram_a),
-        oracle_rows(&all_a),
-        "{what}: A's rows"
+        report.interface.output, *a_output,
+        "{what}: consumed output"
     );
+    assert_eq!(report.interface.input, *b_input, "{what}: consumed input");
+    // B's input is the class `[1]` in every family: the composition has
+    // degree 1.
+    assert_eq!(report.composition_multiplicity, 1, "{what}: multiplicity");
     assert_eq!(
-        labelled_rows(&report.phase_diagram_b),
-        oracle_rows(&all_b),
-        "{what}: B's rows"
+        d.composition_multiplicity, 1,
+        "{what}: multiplicity, decomposed"
     );
+
+    // 2. Every field of the three diagrams.
+    check_report(
+        &format!("{what} | A"),
+        &report.phase_diagram_a,
+        &alice,
+        a,
+        classes,
+        dimension,
+    );
+    check_report(
+        &format!("{what} | B"),
+        &report.phase_diagram_b,
+        &bob,
+        b,
+        classes,
+        dimension,
+    );
+    let composed_label = PrincipalId::new(format!("composed({alice} ∘ {bob})")).unwrap();
+    check_report(
+        &format!("{what} | composed"),
+        &report.phase_diagram_composed,
+        &composed_label,
+        &ids_of(&composed),
+        classes,
+        dimension,
+    );
+
+    // 3. `stable_capabilities_at` names the stable ids, in grant order. It
+    // answers a point query, where nothing is stable at exactly zero — the
+    // opening row at `0.0` is the limit just above zero, not that query.
+    for (principal, grants) in [(&alice, a), (&bob, b)] {
+        for (trust, _, _) in oracle_rows(&namespace_of(grants)) {
+            let expected: Vec<String> = grants
+                .iter()
+                .filter(|id| trust > 0.0 && turn_on(id) <= trust)
+                .map(|id| (*id).to_string())
+                .collect();
+            assert_eq!(
+                stable_capabilities_at(&acl, principal, TrustLevel::new(trust)).unwrap(),
+                expected,
+                "{what}: stable at {trust}"
+            );
+        }
+    }
+
+    // 4. The decomposition, vector by vector.
     let composed_rows = oracle_rows(&composed);
-    assert_eq!(
-        labelled_rows(&report.phase_diagram_composed),
-        composed_rows,
-        "{what}: composed rows"
-    );
-    assert_eq!(
-        report.phase_diagram_composed.total_capabilities,
-        composed.len(),
-        "{what}: total capabilities"
-    );
-
-    // 2. The counts are read off those rows at every compared level …
     let levels: Vec<f64> = composed_rows.iter().map(|(trust, _, _)| *trust).collect();
-    assert_eq!(trusts_of(&decomposition), levels, "{what}: compared levels");
-    for (i, trust) in decomposition.trust_levels.iter().enumerate() {
-        let t = trust.value();
+    let count_of = |namespace: &[(String, f64)]| {
+        levels
+            .iter()
+            .map(|trust| met(namespace, *trust))
+            .collect::<Vec<usize>>()
+    };
+    let expected_a = count_of(&side_a);
+    let expected_b = count_of(&side_b);
+    let expected_shared = count_of(&shared);
+    let expected_composed = count_of(&composed);
+    let expected_predicted: Vec<usize> = expected_a
+        .iter()
+        .zip(&expected_b)
+        .zip(&expected_shared)
+        .map(|((x, y), s)| x + y - s)
+        .collect();
+    assert_eq!(trusts_of(&d), levels, "{what}: compared levels");
+    assert_eq!(d.retained_a, expected_a, "{what}: retained A");
+    assert_eq!(d.retained_b, expected_b, "{what}: retained B");
+    assert_eq!(d.shared, expected_shared, "{what}: shared");
+    assert_eq!(d.predicted, expected_predicted, "{what}: predicted");
+    assert_eq!(d.composed, expected_composed, "{what}: measured");
+    assert!(d.deviating.is_empty(), "{what}: deviations");
+
+    // 5. The measured counts are read off the returned rows, at every
+    // compared level …
+    for (trust, expected) in d.trust_levels.iter().zip(&expected_composed) {
         assert_eq!(
             rows_in_force(&report.phase_diagram_composed, *trust),
-            decomposition.composed[i],
-            "{what}: in force at {t}"
-        );
-        assert_eq!(
-            decomposition.composed[i],
-            met(&composed, t),
-            "{what}: measured at {t}"
-        );
-        // 3. … the prediction is inclusion–exclusion …
-        assert_eq!(
-            decomposition.predicted[i],
-            met(&side_a, t) + met(&side_b, t) - met(&shared, t),
-            "{what}: predicted at {t}"
+            *expected,
+            "{what}: in force at {}",
+            trust.value()
         );
     }
-    // … and the rows hold strictly between levels as well …
+    // … and strictly between levels as well …
     for pair in levels.windows(2) {
-        let t = (pair[0] + pair[1]) / 2.0;
+        let trust = (pair[0] + pair[1]) / 2.0;
         assert_eq!(
-            rows_in_force(&report.phase_diagram_composed, TrustLevel::new(t)),
-            met(&composed, t),
-            "{what}: in force at {t}"
+            rows_in_force(&report.phase_diagram_composed, TrustLevel::new(trust)),
+            met(&composed, trust),
+            "{what}: in force at {trust}"
         );
     }
-    // 4. … and the two sides of the law agree.
+
+    // 6. … and the verdict and its rival law agree with them.
     assert!(report.is_additive, "{what}: verdict");
     assert!(
         report.non_additive_breakpoints.is_empty(),
-        "{what}: deviations"
+        "{what}: named deviations"
+    );
+    assert!(
+        d.deviating_against(&expected_predicted).unwrap().is_empty(),
+        "{what}: the additive law does not deviate"
+    );
+    let one_more: Vec<usize> = expected_composed.iter().map(|count| count + 1).collect();
+    let named: Vec<f64> = d
+        .deviating_against(&one_more)
+        .unwrap()
+        .iter()
+        .map(|t| t.value())
+        .collect();
+    assert_eq!(
+        named, levels,
+        "{what}: a law one too high everywhere is named everywhere"
     );
 }
 
@@ -769,6 +930,7 @@ fn every_composition_of_a_family_matches_an_independent_oracle() {
             b,
             a_output: "hand",
             b_input: "hand",
+            solo: false,
         });
     }
 }
@@ -880,6 +1042,66 @@ fn distinct_interfaces_and_other_spaces_match_an_independent_oracle() {
                 b,
                 a_output: "out",
                 b_input: "in",
+                solo: false,
+            });
+        }
+    }
+}
+
+/// Review round 9: a principal composed with itself at distinct interfaces
+/// was outside both families — they always create two principals — and a
+/// mutant dropping its last composed row survived. One principal then holds
+/// both interfaces, and retains each on the side that does not consume it.
+/// Every subset of each family's classes, against the same oracle.
+#[test]
+fn self_composition_matches_an_independent_oracle() {
+    // The same interface id on both sides, on Gr(2,5).
+    let mut classes = vec![class("hand", &[1], 1)];
+    classes.extend(FAMILY.iter().copied());
+    for subset in 0..1usize << FAMILY.len() {
+        let mut grants = vec!["hand"];
+        for (bit, class) in FAMILY.iter().enumerate() {
+            if (subset >> bit) & 1 == 1 {
+                grants.push(class.id);
+            }
+        }
+        check(&Composition {
+            what: format!("self-composition, same interface, subset {subset}"),
+            grassmannian: (2, 5),
+            classes: classes.clone(),
+            a: grants.clone(),
+            b: grants.clone(),
+            a_output: "hand",
+            b_input: "hand",
+            solo: true,
+        });
+    }
+
+    // Distinct interface ids, on every space of the second family.
+    for space in spaces() {
+        let (k, n) = space.grassmannian;
+        let mut classes = vec![class("out", &[1], 1), class("in", &[1], 1)];
+        classes.extend(space.pinned.iter().copied());
+        classes.extend(space.pool.iter().copied());
+        for subset in 0..1usize << space.pool.len() {
+            let mut grants = vec!["out", "in"];
+            grants.extend(space.pinned.iter().map(|class| class.id));
+            for (bit, class) in space.pool.iter().enumerate() {
+                if (subset >> bit) & 1 == 1 {
+                    grants.push(class.id);
+                }
+            }
+            check(&Composition {
+                what: format!(
+                    "Gr({k},{n}), self-composition, distinct interfaces, subset {subset}"
+                ),
+                grassmannian: space.grassmannian,
+                classes: classes.clone(),
+                a: grants.clone(),
+                b: grants.clone(),
+                a_output: "out",
+                b_input: "in",
+                solo: true,
             });
         }
     }

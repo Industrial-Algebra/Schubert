@@ -26,10 +26,11 @@
 //!
 //! A capability turns on at its threshold. The **raw walls** that a
 //! [`StabilityReport`] also lists are another quantity, in another unit:
-//! the `amari_enumerative` wall-crossing engine places a class at
-//! `codim(λ) / dim(λ)` — a ratio in the class's own dimension, not the
-//! ambient one. On `Gr(2, 4)` the class `[1]` turns on at `1/4` and has
-//! its raw wall at `1/3`.
+//! the `amari_enumerative` wall-crossing engine lists one wall per
+//! distinct capability of nonzero class dimension, at `codim(λ) / dim(λ)`
+//! — a ratio in the class's own dimension, not the ambient one, and none
+//! for the point class. On `Gr(2, 4)` the class `[1]` turns on at `1/4` and
+//! has its raw wall at `1/3`.
 //!
 //! The **phase diagram** is the piecewise-constant, non-decreasing function
 //! mapping trust levels to counts of stable capabilities. It steps at the
@@ -238,9 +239,9 @@ pub struct StabilityBreakpoint {
 /// Complete stability analysis for a principal.
 ///
 /// Contains the phase diagram (the rows where the stable set changes, plus
-/// the opening sample), the engine's raw walls (one per class — a different
-/// quantity from a threshold, see [`StabilityReport::walls`]), and the total
-/// number of capabilities analyzed.
+/// the opening sample), the engine's raw walls (one per distinct capability
+/// of nonzero class dimension — see [`StabilityReport::walls`]), and the
+/// total number of capabilities analyzed.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct StabilityReport {
@@ -293,7 +294,8 @@ pub struct StabilityReport {
 ///
 /// let report = analyze_stability(&acl, &alice)?;
 /// // report.phase_diagram — the opening sample, then each trust level where stability changes
-/// // report.walls — the engine's raw walls, one per class
+/// // report.walls — the engine's raw walls, one per distinct capability
+/// //                of nonzero class dimension
 /// # Ok::<(), schubert::SchubertError>(())
 /// ```
 ///
@@ -533,9 +535,9 @@ pub struct InterfaceCapabilities {
 ///
 /// It is the *retained* diagrams, for the interface chosen, that determine
 /// `P_C` — not the constituents' standalone diagrams. The same two
-/// principals compose to a different `P_C` under a different interface,
-/// and the same pair of retained count diagrams composes to a different
-/// `P_C` according to which capabilities the two sides share.
+/// principals can compose to a different `P_C` under a different
+/// interface, and the same pair of retained count diagrams can compose to
+/// a different `P_C` according to which capabilities the two sides share.
 ///
 /// Under per-capability stability the relation is a theorem —
 /// inclusion–exclusion over the retained constituents — so `is_additive`
@@ -594,7 +596,8 @@ pub struct ComposedStabilityReport {
     pub phase_diagram_a: StabilityReport,
     /// Phase diagram of `B` (all its capabilities).
     pub phase_diagram_b: StabilityReport,
-    /// Phase diagram of the composed principal `C = A ∘_S B`.
+    /// Phase diagram of the composed principal `C = A ∘_S B`, whose
+    /// `principal` is the synthesized label `composed(<A> ∘ <B>)`.
     pub phase_diagram_composed: StabilityReport,
     /// `true` iff `P_C` equals the additive prediction
     /// `retained_A + retained_B − shared` at every trust level compared —

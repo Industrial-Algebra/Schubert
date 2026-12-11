@@ -12,8 +12,9 @@
 //! The seam under test: the expiring capability `temp_sign` shares partition
 //! λ=\[2\] (threshold 1/2) with the permanent capability `audit`. When
 //! `temp_sign` dies, the composed breakpoint at 1/2 must survive (`audit`
-//! holds it) and only the stable count there may drop. A moved breakpoint or
-//! a failed prediction is an implementation defect — report it.
+//! holds it); the stable count is then one lower at 1/2 and at every higher
+//! breakpoint — wherever `temp_sign` was stable. A moved breakpoint or a
+//! failed prediction is an implementation defect — report it.
 //!
 //! Semantic bridge (ADR-0001): expired grant ⇒ capability dead ⇒ principal
 //! rebuilt without it. `verify_at` instruments the time wall; a second
@@ -156,7 +157,8 @@ fn main() -> schubert::Result<()> {
     } else if pre_bps == post_bps {
         println!("\nRESULT: trust×time product is additive — the composed λ=[2] wall");
         println!("(threshold 1/2) is unchanged by temp_sign's death; it is held by audit,");
-        println!("not by the expiring grant, and only the stable count there drops.");
+        println!("not by the expiring grant; the stable count is one lower there");
+        println!("and at every higher breakpoint, wherever temp_sign was stable.");
         println!("Checked by inclusion–exclusion from the constituents.");
     } else {
         println!("\nRESULT: additive, but the breakpoint set moved across the cliff —");

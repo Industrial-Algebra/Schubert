@@ -7,8 +7,8 @@
 //! Pins the trust×time product: the expiring capability `temp_sign` shares
 //! partition λ=[2] (threshold 1/2) with the permanent capability `audit`.
 //! When `temp_sign` dies at the time wall, the composed breakpoint set must
-//! not move, because `audit` still holds the λ=[2] wall — only the stable
-//! count there drops. The verdict rests on threshold semantics and a
+//! not move, because `audit` still holds the λ=[2] wall; the stable count is
+//! one lower at 1/2 and above. The verdict rests on threshold semantics and a
 //! prediction built from the constituents (inclusion–exclusion), not on the
 //! engine comparing itself with itself.
 
@@ -188,7 +188,8 @@ fn cliff_changes_counts_not_breakpoints() {
 
     // Pre: {temp_sign, audit} turn on at 1/2, {manage} at 3/4.
     assert_eq!(breakpoint_counts(&report_pre), vec![0, 2, 3]);
-    // Post: temp_sign is gone; audit alone holds the 1/2 breakpoint.
+    // Post: temp_sign is gone; audit alone holds the 1/2 breakpoint, and
+    // the count is one lower from 1/2 up.
     assert_eq!(breakpoint_counts(&report_post), vec![0, 1, 2]);
 }
 
