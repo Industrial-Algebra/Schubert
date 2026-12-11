@@ -589,9 +589,9 @@ pub struct ComposedStabilityReport {
     /// `0.0` is read as the limit just above zero; before a first row above
     /// zero a diagram counts nothing. The verdict compares counts only: it
     /// does not validate ids, labels, or the structure of the entries. A
-    /// row outside `[0, 1]` is compared at its clamped value and named in
-    /// `non_additive_breakpoints` there only if the counts differ — so two
-    /// such rows can share one label, and one that agrees is not named.
+    /// row outside `[0, 1]` is compared at its raw value; only the label
+    /// published for it is clamped into the unit interval — so two such
+    /// rows can share one label, and one that agrees is not named.
     ///
     /// Stability is per-capability, so by inclusion–exclusion this is a
     /// theorem: the flag guards the engine against implementation drift.
@@ -714,8 +714,9 @@ pub struct AdditiveDecomposition {
     /// where the prediction can change — plus every entry of the returned
     /// composed diagram — where the measurement can. An entry off the grid
     /// deviates only if the counts differ there. When the instrument is
-    /// sound the diagram's entries are a subset of the thresholds. Each
-    /// sample is clamped into the unit interval.
+    /// sound the diagram's entries are a subset of the grid, the synthetic
+    /// opening sample included. Only the published labels are clamped into
+    /// the unit interval; the comparison uses each sample as it stands.
     pub trust_levels: Vec<TrustLevel>,
     /// Stable count of `A′` at each trust level.
     pub retained_a: Vec<usize>,

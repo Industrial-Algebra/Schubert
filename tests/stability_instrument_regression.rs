@@ -447,6 +447,60 @@ fn an_empty_composition_keeps_its_opening_row() {
     assert!(report.non_additive_breakpoints.is_empty());
 }
 
+/// The rows a sound diagram has for `thresholds`: one at the synthetic
+/// opening sample `0.0` and one per distinct positive threshold, each
+/// counting the thresholds met there. Computed here, not by the crate.
+fn sound_rows(thresholds: &[TrustLevel]) -> Vec<(f64, usize)> {
+    let mut levels: Vec<f64> = vec![0.0];
+    levels.extend(thresholds.iter().map(|t| t.value()).filter(|t| *t > 0.0));
+    levels.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    levels.dedup();
+    levels
+        .into_iter()
+        .map(|t| (t, thresholds.iter().filter(|x| x.value() <= t).count()))
+        .collect()
+}
+
+/// Review round 6: every composed fixture so far opened on an *empty* row.
+/// With the identity class retained the composed diagram opens on a
+/// populated one — stable from every positive trust — and a filter that
+/// dropped it after the verdict passed the whole suite. The rows, the
+/// decomposition and the verdict are pinned together on it.
+#[test]
+fn a_populated_opening_row_survives_the_verdict() {
+    let mut acl = controller(&[("hand", &[1]), ("unit", &[]), ("audit", &[2])]).unwrap();
+    let alice = holder(&mut acl, "alice", &["hand", "unit"]).unwrap();
+    let bob = holder(&mut acl, "bob", &["hand", "audit"]).unwrap();
+
+    // Retained: the identity class and `(2)` — thresholds 0 and 1/2.
+    let unit = stability_threshold((2, 4), &[]).unwrap();
+    let audit = stability_threshold((2, 4), &[2]).unwrap();
+    let report = analyze_composed_stability(&acl, &alice, "hand", &bob, "hand").unwrap();
+    let d = decompose_composed_stability(&acl, &alice, "hand", &bob, "hand").unwrap();
+
+    let summary: Vec<(f64, usize)> = report
+        .phase_diagram_composed
+        .phase_diagram
+        .iter()
+        .map(|row| (row.trust_level.value(), row.stable_capabilities.len()))
+        .collect();
+    assert_eq!(summary, sound_rows(&[unit, audit]));
+    assert_eq!(summary, vec![(0.0, 1), (0.5, 2)]);
+    // The opening row is the limit just above zero: at any positive trust
+    // below 1/2 the identity class is already in force.
+    assert_eq!(
+        rows_in_force(&report.phase_diagram_composed, TrustLevel::new(0.125)),
+        1
+    );
+    // Compared from that limit upward — and additive.
+    let levels: Vec<f64> = d.trust_levels.iter().map(|t| t.value()).collect();
+    assert_eq!(levels, vec![0.0, 0.5]);
+    assert_eq!(d.composed, vec![1, 2]);
+    assert_eq!(d.predicted, vec![1, 2]);
+    assert!(report.is_additive);
+    assert!(report.non_additive_breakpoints.is_empty());
+}
+
 /// Pre-0.6.0 defect: `stable_capabilities_at` returned the first N granted
 /// capabilities, where N was the stable count. Here the point class σ(2,2)
 /// is granted first and is stable only at full trust; `read` is stable from
