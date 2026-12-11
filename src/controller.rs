@@ -833,8 +833,13 @@ impl AccessController {
 
     /// Analyze stability for multiple principals in parallel.
     ///
-    /// Returns one `StabilityReport` per principal, identical to what
-    /// [`analyze_stability`](crate::analyze_stability) returns sequentially.
+    /// Returns one `Result<StabilityReport>` per principal, in input
+    /// order — each identical to what
+    /// [`analyze_stability`](crate::analyze_stability) returns
+    /// sequentially, errors included: `PrincipalNotFound` for an unknown
+    /// id, and the [`stability_threshold`](crate::stability::stability_threshold)
+    /// errors for a held class that
+    /// cannot be measured.
     #[cfg(feature = "parallel")]
     pub fn stability_batch(
         &self,

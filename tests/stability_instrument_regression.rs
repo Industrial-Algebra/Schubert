@@ -187,9 +187,10 @@ fn stability_is_inclusive_at_the_threshold_and_absent_at_zero_trust() {
 }
 
 /// `TrustLevel`'s tuple field is public, so a caller can leave the `[0, 1]`
-/// domain the constructor clamps to. Outside it the predicate compares the
-/// raw value as-is: above `FULL` every positive-dimension class is stable,
-/// and a NaN or negative trust stabilizes nothing.
+/// domain the constructor clamps finite values to. Outside it the
+/// predicate compares the raw value as-is: above `FULL` every
+/// positive-dimension class is stable, and a NaN or negative trust
+/// stabilizes nothing.
 #[test]
 fn raw_trust_outside_the_unit_interval_is_compared_as_is() {
     let point = stability_threshold((2, 4), &[2, 2]).unwrap();
@@ -197,6 +198,119 @@ fn raw_trust_outside_the_unit_interval_is_compared_as_is() {
     assert!(is_stable_at(TrustLevel(f64::INFINITY), point));
     assert!(!is_stable_at(TrustLevel(f64::NAN), point));
     assert!(!is_stable_at(TrustLevel(-1.0), point));
+    // The comparison is literal on both sides. Against every threshold
+    // `stability_threshold` can return (all at most `FULL`) a clamped trust
+    // would answer the same; only a raw threshold above `FULL` tells
+    // "compared as-is" apart from "clamped first".
+    assert!(is_stable_at(TrustLevel(3.5), TrustLevel(3.5)));
+    assert!(!is_stable_at(TrustLevel(3.0), TrustLevel(3.5)));
+}
+
+/// A class held on a Grassmannian past the precision bound
+/// [`stability_threshold`] accepts is measured nowhere: every analysis
+/// function names [`SchubertError::InvalidGrassmannian`] — not a partition
+/// error, and not a panic.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn analysis_functions_name_the_dimension_bound() {
+    let n = (1usize << 53) + 2;
+    let mut acl = AccessController::new(1, n).unwrap();
+    acl.register_capability(Capability::new(
+        CapabilityId::new("huge").unwrap(),
+        "huge",
+        vec![1usize << 53],
+        CapabilityKind::ReadLike,
+    ))
+    .unwrap();
+    let who = acl
+        .create_principal(PrincipalId::new("who").unwrap())
+        .unwrap();
+    acl.grant(&who, "huge").unwrap();
+
+    fn names_the_bound<T>(result: Result<T, SchubertError>) -> bool {
+        matches!(
+            result,
+            Err(SchubertError::InvalidGrassmannian { k: 1, n, .. }) if n == (1usize << 53) + 2
+        )
+    }
+    assert!(names_the_bound(analyze_stability(&acl, &who)));
+    assert!(names_the_bound(stable_capabilities_at(
+        &acl,
+        &who,
+        TrustLevel::FULL
+    )));
+}
+
+/// The measurement is namespace arithmetic; a principal id is only a label
+/// on the report. An id the constructor rejects is still reachable through
+/// `Deserialize`, and must not turn the decomposition into an error — a
+/// review round briefly made it one, by reading the measured side off a
+/// report built under a synthesized (validated) id.
+#[cfg(feature = "serde")]
+#[test]
+fn decomposition_does_not_depend_on_the_composed_label() {
+    let mut acl = controller(&[("handoff", &[1])]).unwrap();
+    let alice = deserialized::principal("a\0");
+    let bob = PrincipalId::new("bob").unwrap();
+    acl.create_principal(alice.clone()).unwrap();
+    acl.create_principal(bob.clone()).unwrap();
+    for holder in [&alice, &bob] {
+        acl.grant(holder, "handoff").unwrap();
+    }
+    // The composition is well-formed …
+    schubert::composition::compose(&acl, &alice, "handoff", &bob, "handoff").unwrap();
+    // … so is its decomposition: the interface is consumed on both sides
+    // and nothing is retained.
+    let d = decompose_composed_stability(&acl, &alice, "handoff", &bob, "handoff").unwrap();
+    assert_eq!(d.composed, vec![0]);
+    assert_eq!(d.predicted, vec![0]);
+    assert!(d.deviating.is_empty());
+}
+
+/// Feed a newtype struct the way a real deserializer would — through
+/// `Deserialize`, not `PrincipalId::new` — so an id the constructor rejects
+/// is reachable, as it is to any downstream caller.
+#[cfg(feature = "serde")]
+mod deserialized {
+    use serde::de::{Deserializer, Visitor};
+    use serde::Deserialize;
+
+    use schubert::PrincipalId;
+
+    /// A newtype whose inner value is deserialized directly from `S`.
+    struct Newtype<S>(S);
+
+    impl<'de, S: Deserializer<'de>> Deserializer<'de> for Newtype<S> {
+        type Error = S::Error;
+
+        fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom(
+                "only newtype structs are supported",
+            ))
+        }
+
+        fn deserialize_newtype_struct<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            visitor.visit_newtype_struct(self.0)
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes
+            byte_buf option unit unit_struct seq tuple tuple_struct map struct enum
+            identifier ignored_any
+        }
+    }
+
+    /// A `PrincipalId` carrying text the constructor rejects.
+    pub(super) fn principal(id: &str) -> PrincipalId {
+        PrincipalId::deserialize(Newtype(serde::de::value::StrDeserializer::<
+            serde::de::value::Error,
+        >::new(id)))
+        .expect("a newtype struct deserializes from its inner value")
+    }
 }
 
 /// Pre-0.6.0 defect: `stable_capabilities_at` returned the first N granted

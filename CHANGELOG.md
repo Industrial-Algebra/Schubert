@@ -12,13 +12,16 @@
     *composed* namespace, so `is_additive` was `true` by construction and
     `non_additive_breakpoints` could never populate. The prediction is now
     built from the constituents — `P_A′ + P_B′ − P_shared` — and checked
-    against the composed diagram.
+    against the composed diagram the call returns, at every trust level
+    compared: the grid and each of that diagram's entries.
   - **Phase diagrams were flat in trust.** The phase-window condition kept
     every positive-dimension class stable at every positive trust. Counts now
     follow **threshold semantics**: a capability is stable at positive trust
-    from `|λ| / (k·(n−k))` upward (inclusive; `k·(n−k)` at most 2^53 — beyond
-    that the quotient is not representable and `stability_threshold` returns
-    `InvalidGrassmannian`).
+    from `|λ| / (k·(n−k))` upward (inclusive). `stability_threshold` returns
+    `InvalidGrassmannian` unless `k·(n−k)` fits in a `usize` and is at most
+    2^53 — a conservative bound guaranteeing both operands of the division
+    are exact — and the analysis functions surface that error for a held
+    class on such a Grassmannian.
   - **Stability labels followed grant order.** `StabilityBreakpoint` labels
     and `stable_capabilities_at` returned the first *N* granted capabilities,
     where *N* was the stable count — also in
@@ -37,17 +40,21 @@
 
 ### Changed
 
-- Phase diagrams with more than one distinct threshold are now staircases
-  (an empty or identity-only holder still has the single opening entry).
-  That entry sits at trust `0.0` and records the limit just above zero —
-  nothing is stable at exactly zero. The point class is stable exactly at
-  full trust. `StabilityReport.walls` remains the raw amari engine view —
-  one wall per class at the ratio `codim(λ) / dim(λ)`, a different unit
-  from the diagram's thresholds.
+- Phase diagrams carry one opening entry at trust `0.0` plus one entry per
+  distinct positive threshold; a holder with nothing but the identity class
+  (or nothing at all) has the opening entry alone. The opening entry records
+  the limit just above zero — nothing is stable at exactly zero — and at
+  every entry `unstable_capabilities` is the complement of
+  `stable_capabilities`. On the unit interval of trust the point class is
+  stable exactly at full trust. `StabilityReport.walls` remains the raw amari
+  engine view — one wall per class except the point class, at the ratio
+  `codim(λ) / dim(λ)` of the class's own dimension — a different unit from
+  the diagram's thresholds.
 - `is_stable_at` is defined for any `TrustLevel`, including a raw value
-  outside the unit interval built through the public tuple field: it is
-  compared as-is (above `FULL` every positive-dimension class is stable; a
-  NaN or negative trust stabilizes nothing).
+  outside the unit interval built through the public tuple field: the
+  comparison is literal on both sides (above `FULL` every positive-dimension
+  class is stable; a NaN or negative trust stabilizes nothing).
+  `TrustLevel::new` clamps finite values and passes NaN through.
 
 ### Added
 

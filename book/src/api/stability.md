@@ -12,9 +12,9 @@ threshold(λ) = |λ| / (k · (n − k))
 ```
 
 It is stable at trust `t` iff `t > 0` and `t ≥ threshold(λ)` — stable *from*
-its threshold upward, the wall itself included. The identity class is stable
-at every positive trust, the point class exactly at full trust, and nothing
-at exactly zero trust.
+its threshold upward, the wall itself included. Every threshold lies in the
+unit interval: the identity class is stable at every positive trust, the point
+class from full trust upward, and nothing at exactly zero trust.
 
 On `Gr(2,4)`:
 
@@ -36,16 +36,24 @@ assert!(!is_stable_at(TrustLevel::new(0.49), sign));
 ```
 
 `stability_threshold` validates its inputs: `InvalidGrassmannian` unless
-`k ≥ 1`, `n ≥ 2`, `k < n` and `k · (n − k)` is at most 2^53 (past that the
-quotient is not representable as an `f64`); `InvalidPartition` unless the
-partition has at most `k` parts, each at most `n − k`, weakly decreasing.
-The analysis functions return the same `InvalidPartition` for a held class
-that does not fit — `analyze_composed_stability` and
+`k ≥ 1`, `n ≥ 2`, `k < n` and `k · (n − k)` fits in a `usize` and is at most
+2^53; `InvalidPartition` unless the partition has at most `k` parts, each at
+most `n − k`, weakly decreasing. The 2^53 bound is conservative — it
+guarantees both operands of the division are exact `f64` integers, so the
+quotient is correctly rounded; past it the casts alone could round a
+non-point class up to the point class's `1.0`. A dimension whose quotient is
+still exact (2^54 with codimension 2^53) is refused too, and on a 32-bit
+target the `usize` bound is the tighter one.
+
+Every analysis function returns those errors for a held class: the
+`InvalidPartition` above for one that does not fit, and `InvalidGrassmannian`
+on such a Grassmannian. `analyze_composed_stability` and
 `decompose_composed_stability` validate both principals before composing.
 
 `TrustLevel`'s tuple field is public: a raw value outside `[0, 1]` is
-compared as-is by `is_stable_at` — above `FULL` every positive-dimension
-class is stable, and a NaN or negative trust stabilizes nothing.
+compared literally by `is_stable_at`, on both sides — above `FULL` every
+positive-dimension class is stable, and a NaN or negative trust stabilizes
+nothing. `TrustLevel::new` clamps finite values and passes NaN through.
 
 ## analyze_stability
 
@@ -58,14 +66,16 @@ let report = analyze_stability(&acl, &principal)?;
 ```rust
 pub struct StabilityReport {
     pub principal: PrincipalId,
-    /// Ascending by trust. Each entry is in force from its trust level up
+    /// One opening entry at 0.0 plus one per distinct positive threshold,
+    /// ascending by trust. Each entry is in force from its trust level up
     /// to the next, and `unstable_capabilities` is the complement of
-    /// `stable_capabilities`. The opening entry at 0.0 is the limit just
-    /// above zero (nothing is stable at exactly zero). With no positive
-    /// threshold — empty, or identity-only — it is the only entry.
+    /// `stable_capabilities`. The opening entry is the limit just above
+    /// zero (nothing is stable at exactly zero); with no positive threshold
+    /// — empty, or identity-only — it is the only entry.
     pub phase_diagram: Vec<StabilityBreakpoint>,
-    /// The raw amari engine walls, at each class's ratio
-    /// codim(λ) / dim(λ) — a different unit from the thresholds above.
+    /// The raw amari engine walls: one per class except the point class, at
+    /// the ratio codim(λ) / dim(λ) of the class's own dimension — a
+    /// different unit from the thresholds above.
     pub walls: Vec<Wall>,
     pub total_capabilities: usize,
 }
@@ -92,7 +102,7 @@ grant order — empty at exactly `TrustLevel::NONE`.
 
 `AccessController::stability_batch(&[principal_ids])` returns the same
 reports as `analyze_stability`, computed in parallel — one
-`Result<StabilityReport>` per id.
+`Result<StabilityReport>` per id, in input order, errors included.
 
 ## Composed stability and additivity (Roadmap #17)
 
@@ -106,9 +116,10 @@ P_C(t) = P_A′(t) + P_B′(t) − P_shared(t),   shared = A′ ∩ B′
 ```
 
 That is a **theorem**, not a measurement. `analyze_composed_stability`
-checks it — against the diagram it returns, sampled on the decomposition's
-grid — and reports `is_additive`; `decompose_composed_stability` returns
-the per-trust-level arithmetic:
+checks it — against the diagram it returns, at every trust level of the
+decomposition: the grid plus each of that diagram's entries — and reports
+`is_additive`; `decompose_composed_stability` returns the per-trust-level
+arithmetic:
 
 ```rust
 use schubert::stability::{analyze_composed_stability, decompose_composed_stability};
