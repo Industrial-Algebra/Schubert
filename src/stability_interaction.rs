@@ -127,7 +127,9 @@ fn retained<'a>(
 
 /// Analyze the retained cross-product using Thatch's closure and budget laws.
 /// Shared IDs do not interact with themselves. Budget interference is metadata,
-/// independent of the join penalty. Thatch enumerates the box to verify each join.
+/// independent of the join penalty. A deficit is a prediction of the join-stratum
+/// model, not measured non-additivity: for `[2]` and `[1,1]` on `Gr(2,4)`, it
+/// predicts one stable capability at trust `0.5` where the engine measures two.
 ///
 /// # Examples
 /// ```
@@ -159,7 +161,7 @@ pub fn analyze_composed_stability_with_interaction(
         decompose_composed_stability(controller, principal_a, a_output, principal_b, b_input)?;
     let (k, n) = controller.grassmannian();
     let m = n - k;
-    u32::try_from(m).map_err(|_| {
+    let width = u32::try_from(m).map_err(|_| {
         SchubertError::Generic("Grassmannian slack exceeds Thatch's u32 range".into())
     })?;
     let gr = thatch::Grassmannian::new(k, m).map_err(thatch_error)?;
@@ -183,7 +185,11 @@ pub fn analyze_composed_stability_with_interaction(
             match thatch::pairing(x, y) {
                 Pairing::Incomparable => {
                     let join = x.join_componentwise(y).map_err(thatch_error)?;
-                    thatch::strata(&join, &gr).map_err(thatch_error)?;
+                    if !join.fits_in(k, width) {
+                        return Err(SchubertError::Generic(
+                            "Join exceeds Grassmannian box".into(),
+                        ));
+                    }
                     let join_partition: Vec<_> = join
                         .parts()
                         .iter()

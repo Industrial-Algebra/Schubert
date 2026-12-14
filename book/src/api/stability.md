@@ -6,7 +6,7 @@ Wall-crossing analysis of capability stability under trust degradation.
 
 With the optional `thatch` feature, call `schubert::stability::analyze_composed_stability_with_interaction` with the same controller, principals, and interface IDs as `analyze_composed_stability`. Its `base` report and additive decomposition are unchanged. The extended trust grid also samples each incomparable retained pair’s join threshold. From joint activation until that threshold (exclusive), subtract one per unresolved pair from the additive count, stopping at zero.
 
-For example, `[2]` and `[1,1]` on `Gr(2,4)` both activate at `0.5`. Their join `[2,1]` activates at `0.75`: the adjusted count is one instead of two at `0.5`, and two again at `0.75`. `non_additive_breakpoints` lists the sampled levels with a deficit. Separately, `budget_interferences` lists meeting pairs whose combined codimension exceeds the variety dimension; these records alone do not change counts. Both pair lists follow A’s grant order, then B’s, and omit self-pairs.
+For example, `[2]` and `[1,1]` on `Gr(2,4)` both activate at `0.5`. Their join `[2,1]` activates at `0.75`: the join-stratum model predicts one stable capability at `0.5` where the per-capability engine measures two. This is a predicted interaction deficit, not measured non-additivity. At `0.75` both counts are two. `non_additive_breakpoints` lists the sampled levels with a deficit. Separately, `budget_interferences` lists meeting pairs whose combined codimension exceeds the variety dimension; these records alone do not change counts. Both pair lists follow A’s grant order, then B’s, and omit self-pairs.
 
 ## Threshold semantics
 
