@@ -173,6 +173,7 @@ pub use multi::MultiController;
 pub use principal::{Principal, PrincipalId};
 pub use rate_limit::RateLimiter;
 pub use stability::{
-    analyze_composed_stability, analyze_stability, stable_capabilities_at, ComposedStabilityReport,
+    analyze_composed_stability, analyze_stability, decompose_composed_stability, is_stable_at,
+    stability_threshold, stable_capabilities_at, AdditiveDecomposition, ComposedStabilityReport,
     InterfaceCapabilities, StabilityBreakpoint, StabilityReport, TrustLevel,
 };

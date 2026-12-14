@@ -833,14 +833,18 @@ impl AccessController {
 
     /// Analyze stability for multiple principals in parallel.
     ///
-    /// Returns one `StabilityReport` per principal.
+    /// Returns one `Result<StabilityReport>` per principal, in input
+    /// order — each identical to what
+    /// [`analyze_stability`](crate::analyze_stability) returns
+    /// sequentially, errors included: `PrincipalNotFound` for an unknown
+    /// id, and the [`stability_threshold`](crate::stability::stability_threshold)
+    /// errors for a held class that
+    /// cannot be measured.
     #[cfg(feature = "parallel")]
     pub fn stability_batch(
         &self,
         principal_ids: &[PrincipalId],
     ) -> Vec<Result<crate::stability::StabilityReport>> {
-        let engine = amari_enumerative::WallCrossingEngine::new(self.grassmannian);
-
         principal_ids
             .par_iter()
             .map(|pid| {
@@ -849,40 +853,7 @@ impl AccessController {
                     .get(pid)
                     .ok_or_else(|| SchubertError::PrincipalNotFound(pid.to_string()))?;
 
-                let walls = engine.compute_walls(&principal.namespace);
-                let diagram = engine.phase_diagram(&principal.namespace);
-
-                use std::collections::HashSet;
-                let mut seen = HashSet::new();
-                let breakpoints: Vec<_> = diagram
-                    .into_iter()
-                    .filter_map(|(trust, stable_count)| {
-                        if !seen.insert(stable_count) {
-                            return None;
-                        }
-                        let all_ids: Vec<String> = principal
-                            .namespace
-                            .capabilities
-                            .iter()
-                            .map(|c| c.id.to_string())
-                            .collect();
-                        let stable = all_ids.iter().take(stable_count).cloned().collect();
-                        let unstable: Vec<String> =
-                            all_ids.iter().skip(stable_count).cloned().collect();
-                        Some(crate::stability::StabilityBreakpoint {
-                            trust_level: crate::stability::TrustLevel::new(trust),
-                            stable_capabilities: stable,
-                            unstable_capabilities: unstable,
-                        })
-                    })
-                    .collect();
-
-                Ok(crate::stability::StabilityReport {
-                    principal: pid.clone(),
-                    phase_diagram: breakpoints,
-                    walls,
-                    total_capabilities: principal.capability_count(),
-                })
+                crate::stability::build_stability_report(pid, &principal.namespace)
             })
             .collect()
     }

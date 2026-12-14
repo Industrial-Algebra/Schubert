@@ -1,5 +1,87 @@
 # Changelog
 
+## [0.6.0] — Unreleased
+
+### Fixed
+
+- **#17 instrument repair** — the wall-crossing instrument could not measure
+  what it claimed. Three stacked defects, each now regression-pinned in
+  `tests/stability_instrument_regression.rs`:
+  - **The additivity verdict was a self-comparison.**
+    `analyze_composed_stability` predicted with the stable count of the
+    *composed* namespace, so `is_additive` was `true` by construction and
+    `non_additive_breakpoints` could never populate. The prediction is now
+    built from the constituents — `P_A′ + P_B′ − P_shared` — and checked
+    against the composed diagram the call returns, at every trust level
+    compared: the grid and each of that diagram's entries.
+  - **Phase diagrams were flat in trust.** The phase-window condition
+    enforced no per-capability threshold: on ordinary inputs it held every
+    positive-dimension class stable across the positive range — one plateau,
+    though not at literally every positive trust, the window being evaluated
+    in floating point. Counts now follow **threshold semantics**: a
+    capability is stable at positive trust
+    from `|λ| / (k·(n−k))` upward (inclusive). `stability_threshold` returns
+    `InvalidGrassmannian` unless `k·(n−k)` fits in a `usize` and is at most
+    2^53 — a conservative bound guaranteeing both operands of the division
+    are exact — and the analysis functions surface that error for a held
+    class on such a Grassmannian.
+  - **Stability labels followed grant order.** `StabilityBreakpoint` labels
+    and `stable_capabilities_at` returned the first *N* granted capabilities,
+    where *N* was the stable count — also in
+    `AccessController::stability_batch`, which carried its own copy. They now
+    report the capabilities whose threshold is met.
+- **Stability reports counted a capability once per grant.**
+  `AccessController::grant` accepts the same capability twice; reports now
+  count a capability once, and the retained view of a composition drops
+  every copy of the consumed interface capability (`Namespace::revoke`
+  removes only one).
+- **Stability analysis panicked on an out-of-box class.** Registration
+  accepts a class such as `[2, 2, 1]` on `Gr(2,4)` (more than `k` parts);
+  stability analysis then underflowed inside the engine. Every analysis
+  path — single, composed, batch — now returns `InvalidPartition`. The
+  registry itself still accepts such a class — a separate fix.
+- **`compose` reported a degree of 0 when an interface was not granted
+  first.** The position of each interface capability in its principal's
+  grant list was passed to amari's `composition_multiplicity`, which indexes
+  the lists of *marked* outputs and inputs — one entry each.
+  `CompositionResult.multiplicity` therefore read 0 whenever either
+  interface was not the first capability granted to its principal — both
+  granted first already used the right indices — including every
+  self-composition at distinct interfaces. The degree is a property of the
+  two interface classes and no longer depends on grant order.
+
+### Changed
+
+- Phase diagrams carry one opening entry at trust `0.0` plus one entry per
+  distinct positive threshold; a holder with nothing but the identity class
+  (or nothing at all) has the opening entry alone. The opening entry records
+  the limit just above zero — nothing is stable at exactly zero — and at
+  every entry `unstable_capabilities` is the complement of
+  `stable_capabilities`. On the unit interval of trust the point class is
+  stable exactly at full trust. `StabilityReport.walls` remains the raw amari
+  engine view — one wall per distinct capability of nonzero class dimension
+  (by capability id, not by class; none for the point class), at the ratio
+  `codim(λ) / dim(λ)` of the class's own dimension — a different unit from
+  the diagram's thresholds.
+- `is_stable_at` is defined for any `TrustLevel`, including a raw value
+  outside the unit interval built through the public tuple field: the
+  comparison is literal on both sides (above `FULL` every positive-dimension
+  class is stable; a NaN or negative trust stabilizes nothing).
+  `TrustLevel::new` clamps finite values and passes NaN through.
+
+### Added
+
+- `stability_threshold(grassmannian, partition)` and
+  `is_stable_at(trust, threshold)` — the threshold semantics as public, pure
+  functions.
+- `decompose_composed_stability` → `AdditiveDecomposition`: the
+  per-trust-level arithmetic behind `is_additive`, with
+  `deviating_against(law)` to test any candidate stability law against the
+  measured composed diagram (new `SchubertError::InvalidStabilityLaw` for a
+  mis-shaped law or measured vector). `SchubertError` is not `#[non_exhaustive]` and gains a
+  variant: a downstream exhaustive `match` needs the new arm — the compiler
+  points at it, by design.
+
 ## [0.5.0] — 2026-08-20
 
 ### Added
