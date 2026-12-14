@@ -43,36 +43,42 @@ to every verifier. The seed stays secret.
 use schubert::crypto::{CapabilityVerifier, GrantVerifier};
 
 // Single-capability tokens
-let verifier = CapabilityVerifier::new(issuer.public_key());
+let verifier = CapabilityVerifier::new(issuer.public_key())?;
 verifier.verify(&token)?;                                   // signature check
 let (principal, capability) = verifier.verify_and_extract(&token)?; // + claims
 
 // Multi-capability grants
-let grant_verifier = GrantVerifier::new(issuer.public_key());
-grant_verifier.verify(&grant)?;                 // signature check
-grant_verifier.may(&grant, &[1]);               // geometric containment (bool, see below)
+let grant_verifier = GrantVerifier::new(issuer.public_key())?;
+let verified = grant_verifier.verify(&grant)?;  // checks signature and expiry
+let can_read = verified.may(&[1]);              // geometric containment
 ```
 
 `verify` reconstructs the canonical signing message and checks the Ed25519
 signature with `verify_strict`. A token whose fields are altered after signing
 fails verification.
 
-## Geometric Containment (`GrantVerifier::may`)
+## Geometric Containment (`VerifiedGrant::may`)
+
+`verify` and `verify_at` return an immutable, owned snapshot. Later edits to
+the original token do not change it. The proof records validity at the verification
+time: `may` does not recheck expiry or revocation. The older unchecked
+`GrantVerifier::may` is deprecated.
 
 The killer feature of grant tokens: a verifier can answer *does this grant
 authorize capability P?* using only the signed partition data — no registry
-lookup. `may(grant, required_partition)` returns `true` iff some granted
+lookup. `verified.may(required_partition)` returns `true` iff some granted
 partition `λ` satisfies `required ≤ λ` component-wise:
 
 ```rust
 // A grant carrying only `write` (partition [2]):
-assert!( grant_verifier.may(&grant, &[1]) );       // read  — [1] ≤ [2]
-assert!( grant_verifier.may(&grant, &[2]) );       // write — explicit
-assert!(!grant_verifier.may(&grant, &[2, 1]) );    // manage — not implied
+assert!(verified.may(&[1]));       // read  — [1] ≤ [2]
+assert!(verified.may(&[2]));       // write — explicit
+assert!(!verified.may(&[2, 1]));   // manage — not implied
 
 // A grant carrying `admin` (partition [4,4,4,4] on Gr(4,8)) implies everything:
-assert!( admin_grant_verifier.may(&admin_grant, &[1]) );
-assert!( admin_grant_verifier.may(&admin_grant, &[2, 1]) );
+let admin = admin_grant_verifier.verify(&admin_grant)?;
+assert!(admin.may(&[1]));
+assert!(admin.may(&[2, 1]));
 ```
 
 No special-casing — "write implies read" and "admin implies all" fall out of
@@ -136,7 +142,7 @@ let pinned = issuer.issue_grant_with_options(
     "alice", &[(cap_read(), vec![1])],
     GrantOptions { expires_at: None, nonce: [9u8; 16] })?;
 
-let verifier = GrantVerifier::new(issuer.public_key());
+let verifier = GrantVerifier::new(issuer.public_key())?;
 verifier.verify_at(&session, 1_999_999_999)?;   // Ok — strictly before
 // verifier.verify_at(&session, 2_000_000_000)  // Err(GrantExpired) — at = dead
 ```

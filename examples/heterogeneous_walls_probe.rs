@@ -215,11 +215,12 @@ fn time_wall(
         ));
     };
     let signed = &entry.id;
-    let valid = verifier.verify_at(&grant, 999);
+    // Report only the verification outcome, not the bearer token.
+    let valid = verifier.verify_at(&grant, 999).map(|_| ());
     println!("Time wall: verify_at({signed} grant, now=999) -> {valid:?}");
     assert!(valid.is_ok(), "grant must be valid before expiry");
 
-    let expired = verifier.verify_at(&grant, 1000);
+    let expired = verifier.verify_at(&grant, 1000).map(|_| ());
     println!("Time wall: verify_at({signed} grant, now=1000) -> {expired:?}");
     assert!(
         matches!(expired, Err(SchubertError::GrantExpired { .. })),
