@@ -58,6 +58,11 @@
 use crate::controller::AccessController;
 use crate::error::{Result, SchubertError};
 use crate::principal::PrincipalId;
+#[cfg(feature = "thatch")]
+pub use crate::stability_interaction::{
+    analyze_composed_stability_with_interaction, BudgetInterference, JoinInteraction,
+    StrataInteractionReport,
+};
 use amari_enumerative::{Namespace, Wall, WallCrossingEngine};
 
 /// Trust level from 0.0 (no trust) to 1.0 (full trust).
@@ -1084,7 +1089,7 @@ fn composition_namespaces(
 }
 
 /// Look up a principal's namespace.
-fn principal_namespace<'a>(
+pub(crate) fn principal_namespace<'a>(
     acl: &'a AccessController,
     principal_id: &PrincipalId,
 ) -> Result<&'a Namespace> {

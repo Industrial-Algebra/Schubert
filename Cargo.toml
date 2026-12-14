@@ -10,6 +10,7 @@ keywords = ["access-control", "authorization", "schubert-calculus", "capability"
 categories = ["authentication", "mathematics", "data-structures"]
 
 [features]
+thatch = ["dep:thatch"]
 default = ["std"]
 std = []
 serde = ["amari-enumerative/serde"]
@@ -24,6 +25,7 @@ surreal = ["dep:amari-surreal"]
 axum = ["dep:axum", "dep:base64", "crypto"]
 
 [dependencies]
+thatch = { version = "0.1", optional = true }
 clap = { version = "4", features = ["derive"] }
 amari-enumerative = { version = "0.23", features = ["tropical-schubert"] }
 thiserror = "2"

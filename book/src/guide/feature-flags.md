@@ -7,6 +7,7 @@ breaking existing API.
 
 | Feature | What It Enables |
 |---|---|
+| `thatch` | [Stability interaction analysis](../api/stability.md#strata-interactions): join thresholds and LR-budget interference for retained capability pairs |
 | `std` (default) | HashMap, SystemTime, thread-safe Mutex audit |
 | `serde` | Serialize/Deserialize on all types, JSON I/O |
 | `karpal` | `proof` module: Proven, Property, Rewrite, law checks |

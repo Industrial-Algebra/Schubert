@@ -147,6 +147,8 @@ pub mod rate_limit;
 /// Geometric network routing via Schubert calculus.
 pub mod routing;
 pub mod stability;
+#[cfg(feature = "thatch")]
+mod stability_interaction;
 /// Surreal trust levels (requires `surreal` feature).
 #[cfg(feature = "surreal")]
 pub mod surreal_trust;

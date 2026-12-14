@@ -71,6 +71,7 @@
 
 ### Added
 
+- Optional `thatch` feature: `stability::analyze_composed_stability_with_interaction` reports join-adjusted counts and LR-budget interference without changing the additive base report.
 - `stability_threshold(grassmannian, partition)` and
   `is_stable_at(trust, threshold)` — the threshold semantics as public, pure
   functions.
