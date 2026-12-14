@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- Grant issuance, verification, and decoding reject invalid partitions with the
+  new `SchubertError::InvalidGrantPartition` variant. Partitions must be weakly
+  decreasing, with at most 255 parts and no part greater than 255. Downstream
+  exhaustive error matches must handle the new variant.
 - **#17 instrument repair** — the wall-crossing instrument could not measure
   what it claimed. Three stacked defects, each now regression-pinned in
   `tests/stability_instrument_regression.rs`:
