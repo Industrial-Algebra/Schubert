@@ -56,11 +56,14 @@ async fn write_handler(
     auth: AuthPrincipal,
     Extension(verifier): Extension<Arc<GrantVerifier>>,
 ) -> Result<String, (StatusCode, &'static str)> {
-    // Geometric containment: does this grant authorize a write ([2])?
-    if !verifier.may(&auth.0, &[2]) {
+    // Re-verify to obtain a VerifiedGrant proof, then check geometric containment ([2]).
+    let verified = verifier
+        .verify(&auth.0)
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid or expired grant"))?;
+    if !verified.may(&[2]) {
         return Err((StatusCode::FORBIDDEN, "write not granted"));
     }
-    Ok(format!("writing as {}", auth.0.principal))
+    Ok(format!("writing as {}", verified.principal()))
 }
 ```
 

@@ -47,7 +47,8 @@ let verifier = CapabilityVerifier::new(issuer.public_key())?;
 verifier.verify(&token)?;                                   // signature check
 let (principal, capability) = verifier.verify_and_extract(&token)?; // + claims
 
-// Multi-capability grants
+// Multi-capability grants (0.6 / `develop` checkout; in published 0.5,
+// `verify` returns `()` and containment is called via `grant_verifier.may(&grant, &[1])`)
 let grant_verifier = GrantVerifier::new(issuer.public_key())?;
 let verified = grant_verifier.verify(&grant)?;  // checks signature and expiry
 let can_read = verified.may(&[1]);              // geometric containment
