@@ -1386,16 +1386,21 @@ mod tests {
         let issuer = CapabilityIssuer::generate();
         let verifier = GrantVerifier::new(issuer.public_key()).unwrap();
         let max = usize::from(u16::MAX);
-        let id = "a".repeat(max);
+        let mut id = "é".repeat(max / 2);
+        id.push('a');
+        assert_eq!(id.len(), max);
         let grant = issuer
             .issue_grant(PrincipalId::new(&id).unwrap(), &[grant_cap(&id, vec![])])
             .unwrap();
+        verifier.verify(&grant).unwrap();
         let decoded = GrantToken::from_bytes(&GrantToken::to_bytes(&grant)).unwrap();
         verifier.verify(&decoded).unwrap();
         assert_eq!(decoded.principal.as_str(), id);
         assert_eq!(decoded.capabilities[0].id.as_str(), id);
 
-        let long = "a".repeat(max + 1);
+        let long = format!("{id}a");
+        assert_eq!(long.len(), max + 1);
+        assert!(long.chars().count() <= max);
         let small = PrincipalId::new("a").unwrap();
         for (principal, caps) in [
             (PrincipalId::new(&long).unwrap(), vec![]),
@@ -1417,6 +1422,19 @@ mod tests {
                 matches!(verifier.verify(&invalid), Err(SchubertError::CryptoVerificationFailed(message)) if message.contains("wire limit"))
             );
         }
+    }
+
+    #[test]
+    fn grant_round_trips_maximum_capability_count() {
+        let issuer = CapabilityIssuer::generate();
+        let verifier = GrantVerifier::new(issuer.public_key()).unwrap();
+        let caps = vec![grant_cap("c", vec![]); usize::from(u16::MAX)];
+        let grant = issuer
+            .issue_grant(PrincipalId::new("a").unwrap(), &caps)
+            .unwrap();
+        verifier.verify(&grant).unwrap();
+        let decoded = GrantToken::from_bytes(&GrantToken::to_bytes(&grant)).unwrap();
+        assert_eq!(decoded.capabilities.len(), 65_535);
     }
 
     #[test]
