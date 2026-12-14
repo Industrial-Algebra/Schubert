@@ -83,6 +83,8 @@
 //! - `serde` — Enables `Serialize`/`Deserialize` on key types for policy persistence.
 //! - `karpal` — Enables the [`proof`] module with compile-time verification of access
 //!   control invariants via [`karpal_proof::Proven`] and [`karpal_proof::Rewrite`].
+//! - `thatch` — Enables `stability::analyze_composed_stability_with_interaction`
+//!   for join-stratum predictions and LR-budget interference.
 //! - `parallel` — Enables batch operations via [`rayon`]: [`AccessController::check_batch`],
 //!   [`AccessController::stability_batch`], [`AccessController::compose_batch`].
 //! - `policy` — Enables the [`policy`] module: declarative TOML policy language.
@@ -147,6 +149,8 @@ pub mod rate_limit;
 /// Geometric network routing via Schubert calculus.
 pub mod routing;
 pub mod stability;
+#[cfg(feature = "thatch")]
+mod stability_interaction;
 /// Surreal trust levels (requires `surreal` feature).
 #[cfg(feature = "surreal")]
 pub mod surreal_trust;

@@ -71,6 +71,7 @@
 
 ### Added
 
+- Optional `thatch` feature: `stability::analyze_composed_stability_with_interaction` reports model-predicted interaction deficits and LR-budget interference. For `[2]` and `[1,1]` on `Gr(2,4)` at trust `0.5`, the join-stratum model predicts one stable capability where the additive engine measures two.
 - `stability_threshold(grassmannian, partition)` and
   `is_stable_at(trust, threshold)` — the threshold semantics as public, pure
   functions.
