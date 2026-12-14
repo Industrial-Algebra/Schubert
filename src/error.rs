@@ -50,6 +50,15 @@ pub enum SchubertError {
         capability: String,
     },
 
+    /// A grant partition is out of wire-format bounds or not weakly decreasing.
+    #[error("invalid grant partition {partition:?}: {reason}")]
+    InvalidGrantPartition {
+        /// The partition that was rejected.
+        partition: Vec<usize>,
+        /// The violated constraint.
+        reason: String,
+    },
+
     /// The partition is not valid for the current Grassmannian.
     #[error("invalid partition {partition:?} for Gr({k},{n}): {reason}")]
     InvalidPartition {
