@@ -220,7 +220,9 @@ impl CapabilityIssuer {
     ///
     /// # Errors
     /// Returns [`SchubertError::InvalidGrantPartition`] for partitions that increase,
-    /// have more than 255 parts, or contain a part greater than 255.
+    /// have more than 255 parts, or contain a part greater than 255. Returns
+    /// [`SchubertError::CryptoVerificationFailed`] if the capability count or
+    /// the byte length of any principal or capability ID exceeds 65,535.
     pub fn issue_grant(
         &self,
         principal: PrincipalId,
@@ -236,7 +238,7 @@ impl CapabilityIssuer {
     /// controller round-trip (ADR-0001). The nonce is random.
     ///
     /// # Errors
-    /// Rejects invalid partitions as in [`Self::issue_grant`].
+    /// Rejects invalid partitions and wire lengths as in [`Self::issue_grant`].
     pub fn issue_grant_with_expiry(
         &self,
         principal: PrincipalId,
@@ -256,7 +258,7 @@ impl CapabilityIssuer {
     /// the nonce never participates in the canonical capability sort.
     ///
     /// # Errors
-    /// Rejects invalid partitions as in [`Self::issue_grant`].
+    /// Rejects invalid partitions and wire lengths as in [`Self::issue_grant`].
     pub fn issue_grant_with_options(
         &self,
         principal: PrincipalId,
@@ -265,6 +267,7 @@ impl CapabilityIssuer {
     ) -> Result<GrantToken> {
         let key_bytes = self.signing_key.verifying_key().to_bytes();
 
+        validate_grant_wire_limits(&principal, capabilities.iter().map(|(id, _)| id))?;
         for (_, partition) in capabilities {
             validate_grant_partition(partition)?;
         }
@@ -541,7 +544,7 @@ impl GrantToken {
     /// layout change is breaking per ADR-0001 (Ijima, the sole bearer
     /// holder, re-mints on upgrade).
     ///
-    /// Assumes validated partitions, as returned by issuance or decoding. After
+    /// Assumes validated wire lengths and partitions, as returned by issuance or decoding. After
     /// manually constructing or modifying a grant, verify it before encoding.
     pub fn to_bytes(token: &Self) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -661,7 +664,7 @@ impl GrantVerifier {
         Ok(Self { verifying_key })
     }
 
-    /// Verify a grant token: signature first, then expiry (ADR-0001).
+    /// Validate wire lengths and partitions, then check the signature and expiry (ADR-0001).
     ///
     /// Uses the system wall clock. For deterministic tests or replay, use
     /// [`verify_at`](Self::verify_at). Caller-side revocation composes
@@ -670,8 +673,8 @@ impl GrantVerifier {
     ///
     /// # Errors
     ///
-    /// [`SchubertError::CryptoVerificationFailed`] if the signature or issuer
-    /// key is wrong; [`SchubertError::GrantExpired`] if the grant has expired;
+    /// [`SchubertError::CryptoVerificationFailed`] if wire limits are exceeded or the
+    /// signature or issuer key is wrong; [`SchubertError::GrantExpired`] if the grant has expired;
     /// [`SchubertError::InvalidGrantPartition`] for malformed partitions.
     pub fn verify(&self, grant: &GrantToken) -> Result<()> {
         let now = SystemTime::now()
@@ -683,7 +686,7 @@ impl GrantVerifier {
 
     /// Verify a grant token at an explicit Unix time — deterministic.
     ///
-    /// Verification order: partition validation, signature, then expiry (ADR-0001 rule 2). A grant
+    /// Verification order: wire lengths, partitions, signature, then expiry (ADR-0001 rule 2). A grant
     /// is expired the instant `now_unix >= expires_at` — **the boundary is
     /// inclusive**. Clock-skew tolerance is the verifier's concern, not the
     /// token's (rule 3): near trust boundaries, callers may widen `now_unix`
@@ -693,6 +696,10 @@ impl GrantVerifier {
     ///
     /// Same as [`verify`](Self::verify).
     pub fn verify_at(&self, grant: &GrantToken, now_unix: u64) -> Result<()> {
+        validate_grant_wire_limits(
+            &grant.principal,
+            grant.capabilities.iter().map(|cap| &cap.id),
+        )?;
         for cap in &grant.capabilities {
             validate_grant_partition(&cap.partition)?;
         }
@@ -920,7 +927,26 @@ mod policy_issuance {
 #[cfg(all(feature = "crypto", feature = "policy"))]
 pub use policy_issuance::{issue_grant_under_policy, GrantPolicy};
 
-// ---------- partition helpers ----------
+// ---------- grant validation and partition helpers ----------
+
+fn validate_grant_wire_limits<'a>(
+    principal: &PrincipalId,
+    mut ids: impl ExactSizeIterator<Item = &'a CapabilityId>,
+) -> Result<()> {
+    let max = usize::from(u16::MAX);
+    let field = if principal.as_str().len() > max {
+        "principal byte length"
+    } else if ids.len() > max {
+        "capability count"
+    } else if ids.any(|id| id.as_str().len() > max) {
+        "capability ID byte length"
+    } else {
+        return Ok(());
+    };
+    Err(SchubertError::CryptoVerificationFailed(format!(
+        "grant {field} exceeds wire limit of {max}"
+    )))
+}
 
 fn validate_grant_partition(partition: &[usize]) -> Result<()> {
     let reason = if partition.len() > u8::MAX as usize {
@@ -1353,6 +1379,79 @@ mod tests {
                 assert!(!verifier.may(token, &[256]));
             }
         }
+    }
+
+    #[test]
+    fn grant_wire_length_boundaries() {
+        let issuer = CapabilityIssuer::generate();
+        let verifier = GrantVerifier::new(issuer.public_key()).unwrap();
+        let max = usize::from(u16::MAX);
+        let id = "a".repeat(max);
+        let grant = issuer
+            .issue_grant(PrincipalId::new(&id).unwrap(), &[grant_cap(&id, vec![])])
+            .unwrap();
+        let decoded = GrantToken::from_bytes(&GrantToken::to_bytes(&grant)).unwrap();
+        verifier.verify(&decoded).unwrap();
+        assert_eq!(decoded.principal.as_str(), id);
+        assert_eq!(decoded.capabilities[0].id.as_str(), id);
+
+        let long = "a".repeat(max + 1);
+        let small = PrincipalId::new("a").unwrap();
+        for (principal, caps) in [
+            (PrincipalId::new(&long).unwrap(), vec![]),
+            (small.clone(), vec![grant_cap(&long, vec![])]),
+            (small, vec![grant_cap("c", vec![]); max + 1]),
+        ] {
+            assert!(
+                matches!(issuer.issue_grant(principal.clone(), &caps), Err(SchubertError::CryptoVerificationFailed(message)) if message.contains("wire limit"))
+            );
+            let invalid = GrantToken {
+                principal,
+                capabilities: caps
+                    .into_iter()
+                    .map(|(id, partition)| GrantCapability { id, partition })
+                    .collect(),
+                ..grant.clone()
+            };
+            assert!(
+                matches!(verifier.verify(&invalid), Err(SchubertError::CryptoVerificationFailed(message)) if message.contains("wire limit"))
+            );
+        }
+    }
+
+    #[test]
+    fn grant_partition_validation_covers_both_positions() {
+        let issuer = CapabilityIssuer::generate();
+        let principal = PrincipalId::new("a").unwrap();
+        assert!(matches!(
+            issuer.issue_grant(
+                principal.clone(),
+                &[grant_cap("a", vec![300]), grant_cap("b", vec![1])]
+            ),
+            Err(SchubertError::InvalidGrantPartition { .. })
+        ));
+        let mut grant = issuer
+            .issue_grant(
+                principal,
+                &[grant_cap("a", vec![1]), grant_cap("b", vec![2, 1])],
+            )
+            .unwrap();
+        let verifier = GrantVerifier::new(issuer.public_key()).unwrap();
+        grant.capabilities[1].partition = vec![300];
+        assert!(matches!(
+            verifier.verify(&grant),
+            Err(SchubertError::InvalidGrantPartition { .. })
+        ));
+        grant.capabilities[1].partition = vec![1, 2];
+        grant.signature[0] ^= 1;
+        assert!(matches!(
+            verifier.verify(&grant),
+            Err(SchubertError::InvalidGrantPartition { .. })
+        ));
+        assert!(matches!(
+            GrantToken::from_bytes(&GrantToken::to_bytes(&grant)),
+            Err(SchubertError::InvalidGrantPartition { .. })
+        ));
     }
 
     #[test]
