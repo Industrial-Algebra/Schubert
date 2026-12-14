@@ -56,7 +56,8 @@ async fn write_handler(
     auth: AuthPrincipal,
     Extension(verifier): Extension<Arc<GrantVerifier>>,
 ) -> Result<String, (StatusCode, &'static str)> {
-    // Re-verify to obtain a VerifiedGrant proof, then check geometric containment ([2]).
+    // 0.6 / `develop` checkout (`schubert = { git = "https://github.com/Industrial-Algebra/Schubert", branch = "develop", features = ["axum"] }`).
+    // In published 0.5, `verifier.verify` returns `()` and containment is called via `verifier.may(&auth.0, &[2])`.
     let verified = verifier
         .verify(&auth.0)
         .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid or expired grant"))?;
