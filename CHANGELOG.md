@@ -75,6 +75,9 @@
 
 ### Added
 
+- `GrantVerifier::verify` and `verify_at` now return `Result<VerifiedGrant>`
+  instead of `Result<()>`. Call `verified.may(&partition)` on the owned
+  snapshot instead of the deprecated, unchecked `GrantVerifier::may`.
 - Optional `thatch` feature: `stability::analyze_composed_stability_with_interaction` reports model-predicted interaction deficits and LR-budget interference. For `[2]` and `[1,1]` on `Gr(2,4)` at trust `0.5`, the join-stratum model predicts one stable capability where the additive engine measures two.
 - `stability_threshold(grassmannian, partition)` and
   `is_stable_at(trust, threshold)` — the threshold semantics as public, pure

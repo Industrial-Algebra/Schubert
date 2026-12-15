@@ -525,6 +525,12 @@ pub struct GrantToken {
 }
 
 impl GrantToken {
+    fn contains_partition(&self, partition: &[usize]) -> bool {
+        self.capabilities
+            .iter()
+            .any(|cap| partitions_le(partition, &cap.partition))
+    }
+
     /// Serialize a grant token to the binary wire format.
     ///
     /// ```text
@@ -636,6 +642,67 @@ impl GrantToken {
     }
 }
 
+/// An owned grant whose signature and expiry were checked at verification time.
+/// Containment checks do not recheck expiry or consult a revocation list.
+///
+/// ```compile_fail,E0451
+/// use schubert::crypto::{GrantToken, VerifiedGrant};
+/// fn forge(token: GrantToken) -> VerifiedGrant { VerifiedGrant { token } }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use schubert::crypto::{GrantToken, VerifiedGrant};
+/// fn can_read(grant: &VerifiedGrant) -> bool { grant.may(&[1]) }
+/// fn unchecked(token: &GrantToken) -> bool { can_read(token) }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedGrant {
+    token: GrantToken,
+}
+
+impl VerifiedGrant {
+    /// Whether a signed partition contains `cap_partition` component-wise.
+    ///
+    /// # Examples
+    /// ```
+    /// use schubert::crypto::{GrantToken, GrantVerifier};
+    /// fn can_read(verifier: &GrantVerifier, token: &GrantToken) -> schubert::Result<bool> {
+    ///     Ok(verifier.verify(token)?.may(&[1]))
+    /// }
+    /// ```
+    pub fn may(&self, cap_partition: &[usize]) -> bool {
+        self.token.contains_partition(cap_partition)
+    }
+    /// The signed principal.
+    pub fn principal(&self) -> &PrincipalId {
+        &self.token.principal
+    }
+    /// The signed capabilities and their partitions.
+    pub fn capabilities(&self) -> &[GrantCapability] {
+        &self.token.capabilities
+    }
+    /// The issuance nonce.
+    pub fn nonce(&self) -> &[u8; 16] {
+        &self.token.nonce
+    }
+    /// The expiry in Unix seconds, if set.
+    pub fn expires_at(&self) -> Option<u64> {
+        self.token.expires_at
+    }
+    /// The issuer's public key bytes.
+    pub fn issuer_key(&self) -> &[u8] {
+        &self.token.issuer_key
+    }
+    /// Borrow the immutable snapshot.
+    pub fn token(&self) -> &GrantToken {
+        &self.token
+    }
+    /// Consume the proof and return the underlying token.
+    pub fn into_token(self) -> GrantToken {
+        self.token
+    }
+}
+
 /// Verifier for multi-capability grant tokens.
 ///
 /// Checks cryptographic signatures and performs geometric containment
@@ -666,6 +733,7 @@ impl GrantVerifier {
 
     /// Validate wire lengths and partitions, then check the signature and expiry (ADR-0001).
     ///
+    /// Returns an owned [`VerifiedGrant`] on success.
     /// Uses the system wall clock. For deterministic tests or replay, use
     /// [`verify_at`](Self::verify_at). Caller-side revocation composes
     /// afterward as an OR (access = valid signature AND not expired AND not
@@ -676,7 +744,7 @@ impl GrantVerifier {
     /// [`SchubertError::CryptoVerificationFailed`] if wire limits are exceeded or the
     /// signature or issuer key is wrong; [`SchubertError::GrantExpired`] if the grant has expired;
     /// [`SchubertError::InvalidGrantPartition`] for malformed partitions.
-    pub fn verify(&self, grant: &GrantToken) -> Result<()> {
+    pub fn verify(&self, grant: &GrantToken) -> Result<VerifiedGrant> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| SchubertError::CryptoVerificationFailed(format!("clock error: {e}")))?
@@ -684,7 +752,7 @@ impl GrantVerifier {
         self.verify_at(grant, now)
     }
 
-    /// Verify a grant token at an explicit Unix time — deterministic.
+    /// Verify a grant at an explicit Unix time and return an owned [`VerifiedGrant`].
     ///
     /// Verification order: wire lengths, partitions, signature, then expiry (ADR-0001 rule 2). A grant
     /// is expired the instant `now_unix >= expires_at` — **the boundary is
@@ -695,7 +763,7 @@ impl GrantVerifier {
     /// # Errors
     ///
     /// Same as [`verify`](Self::verify).
-    pub fn verify_at(&self, grant: &GrantToken, now_unix: u64) -> Result<()> {
+    pub fn verify_at(&self, grant: &GrantToken, now_unix: u64) -> Result<VerifiedGrant> {
         validate_grant_wire_limits(
             &grant.principal,
             grant.capabilities.iter().map(|cap| &cap.id),
@@ -712,7 +780,9 @@ impl GrantVerifier {
                 });
             }
         }
-        Ok(())
+        Ok(VerifiedGrant {
+            token: grant.clone(),
+        })
     }
 
     /// Check the Ed25519 signature over the canonical grant encoding.
@@ -759,11 +829,14 @@ impl GrantVerifier {
     ///   (because `[1] ≤ [2]` component-wise).
     /// - **Admin implies all:** If `[4,4,4,4]` is granted on Gr(4,8), every
     ///   partition is implied (because all partitions are ≤ the max).
+    ///
+    /// This method does not verify the token. Prefer [`VerifiedGrant::may`].
+    #[deprecated(
+        since = "0.6.0",
+        note = "verify the grant first and call VerifiedGrant::may instead"
+    )]
     pub fn may(&self, grant: &GrantToken, cap_partition: &[usize]) -> bool {
-        grant
-            .capabilities
-            .iter()
-            .any(|cap| partitions_le(cap_partition, &cap.partition))
+        grant.contains_partition(cap_partition)
     }
 }
 
@@ -1373,10 +1446,10 @@ mod tests {
             let decoded = GrantToken::from_bytes(&bytes).unwrap();
             assert_eq!(GrantToken::to_bytes(&decoded), bytes);
             for token in [&grant, &decoded] {
-                verifier.verify(token).unwrap();
-                assert_eq!(token.capabilities[0].partition, partition);
-                assert!(verifier.may(token, &partition));
-                assert!(!verifier.may(token, &[256]));
+                let verified = verifier.verify(token).unwrap();
+                assert_eq!(verified.capabilities()[0].partition, partition);
+                assert!(verified.may(&partition));
+                assert!(!verified.may(&[256]));
             }
         }
     }
@@ -1521,6 +1594,47 @@ mod tests {
     }
 
     #[test]
+    fn verified_grant_owns_verified_claims() {
+        let issuer = CapabilityIssuer::generate();
+        let mut token = issuer
+            .issue_grant(
+                PrincipalId::new("alice").unwrap(),
+                &[grant_cap("write", vec![2])],
+            )
+            .unwrap();
+        let original = token.clone();
+        let verifier = GrantVerifier::new(issuer.public_key()).unwrap();
+        let verified: VerifiedGrant = verifier.verify(&token).unwrap();
+        assert_eq!(verifier.verify_at(&token, 0).unwrap(), verified);
+        token.capabilities.clear();
+        assert!(verified.may(&[1]));
+        assert_eq!(verified.principal(), &original.principal);
+        assert_eq!(verified.capabilities(), original.capabilities.as_slice());
+        assert_eq!(verified.nonce(), &original.nonce);
+        assert_eq!(verified.expires_at(), original.expires_at);
+        assert_eq!(verified.issuer_key(), original.issuer_key.as_slice());
+        assert_eq!(verified.token(), &original);
+        assert_eq!(verified.into_token(), original);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn deprecated_may_agrees_with_verified_may() {
+        let issuer = CapabilityIssuer::generate();
+        let token = issuer
+            .issue_grant(
+                PrincipalId::new("alice").unwrap(),
+                &[grant_cap("read", vec![1])],
+            )
+            .unwrap();
+        let verifier = GrantVerifier::new(issuer.public_key()).unwrap();
+        let verified = verifier.verify(&token).unwrap();
+        for partition in [[1], [2]] {
+            assert_eq!(verifier.may(&token, &partition), verified.may(&partition));
+        }
+    }
+
+    #[test]
     fn grant_may_single_cap() {
         let issuer = CapabilityIssuer::generate();
         let grant = issuer
@@ -1531,8 +1645,9 @@ mod tests {
             .unwrap();
 
         let verifier = GrantVerifier::new(issuer.public_key()).expect("valid key");
-        assert!(verifier.may(&grant, &[1]));
-        assert!(!verifier.may(&grant, &[2]));
+        let verified = verifier.verify(&grant).unwrap();
+        assert!(verified.may(&[1]));
+        assert!(!verified.may(&[2]));
     }
 
     #[test]
@@ -1547,9 +1662,10 @@ mod tests {
             .unwrap();
 
         let verifier = GrantVerifier::new(issuer.public_key()).expect("valid key");
-        assert!(verifier.may(&grant, &[1])); // read implied by write
-        assert!(verifier.may(&grant, &[2])); // write explicitly granted
-        assert!(!verifier.may(&grant, &[2, 1])); // manage not granted
+        let verified = verifier.verify_at(&grant, 0).unwrap();
+        assert!(verified.may(&[1])); // read implied by write
+        assert!(verified.may(&[2])); // write explicitly granted
+        assert!(!verified.may(&[2, 1])); // manage not granted
     }
 
     #[test]
@@ -1564,10 +1680,11 @@ mod tests {
             .unwrap();
 
         let verifier = GrantVerifier::new(issuer.public_key()).expect("valid key");
-        assert!(verifier.may(&grant, &[1]));
-        assert!(verifier.may(&grant, &[2]));
-        assert!(verifier.may(&grant, &[3, 1]));
-        assert!(verifier.may(&grant, &[4, 4, 4, 4]));
+        let verified = verifier.verify(&grant).unwrap();
+        assert!(verified.may(&[1]));
+        assert!(verified.may(&[2]));
+        assert!(verified.may(&[3, 1]));
+        assert!(verified.may(&[4, 4, 4, 4]));
     }
 
     #[test]
@@ -1631,10 +1748,8 @@ mod tests {
         let verifier = CapabilityVerifier::new(issuer.public_key()).expect("valid key");
         verifier.verify(&single).unwrap();
         let gv = GrantVerifier::new(issuer.public_key()).expect("valid key");
-        gv.verify(&grant).unwrap();
-
-        // Grant may() with original partition should pass
-        assert!(gv.may(&grant, &[1]));
+        let verified = gv.verify(&grant).unwrap();
+        assert!(verified.may(&[1]));
     }
 
     #[test]

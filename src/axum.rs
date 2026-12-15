@@ -28,8 +28,8 @@
 //! }
 //! ```
 //!
-//! For capability-specific authorization, call `GrantVerifier::may` directly
-//! in the handler (extract the verifier via a second `Extension` argument).
+//! For capability-specific authorization, extract the verifier via a second
+//! `Extension` argument and use `verifier.verify(&grant)?.may(&partition)`.
 
 use crate::crypto::{GrantToken, GrantVerifier};
 use axum::{
@@ -50,8 +50,8 @@ use std::sync::Arc;
 /// .layer(Extension(Arc::new(grant_verifier)))
 /// ```
 ///
-/// On success the grant is fully signature-verified and the handler may
-/// consult `GrantVerifier::may` for capability-specific authorization.
+/// On success the grant has passed signature and expiry checks. The public
+/// field is a raw token, not a [`VerifiedGrant`](crate::crypto::VerifiedGrant).
 #[derive(Debug, Clone)]
 pub struct AuthPrincipal(pub GrantToken);
 
