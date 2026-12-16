@@ -2772,7 +2772,7 @@ bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$
 bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$G"; norm() { sed -n "/^warning: /,\$p" "$1" | sed -e "/generated [0-9][0-9]* warnings\?\$/,\$d" -e "s/^\( *--> [^:]*\):[0-9]*:[0-9]*\$/\1/" -e "/^ *[0-9][0-9]* |/{s/^ *[0-9][0-9]* |/ |/;b}" -e "/^ *| *[\^ ]*\$/d" -e "/^ *[\^][\^ ]*\$/d"; }; count() { grep -a -c "^warning: " "$1"; }; cargo doc --no-default-features --no-deps > "$G/doc-nodefault.log" 2>&1; rc=$?; B=$(mktemp -d); git archive 7f9a0fc | tar -x -C "$B"; (cd "$B" && cargo doc --no-default-features --no-deps > doc.log 2>&1); rb=$?; norm "$B/doc.log" > "$G/warns-baseline-nodefault.txt"; norm "$G/doc-nodefault.log" > "$G/warns-nodefault.txt"; cb=$(count "$B/doc.log"); ct=$(count "$G/doc-nodefault.log"); rm -rf "$B"; diff "$G/warns-baseline-nodefault.txt" "$G/warns-nodefault.txt"; d=$?; nb=$(wc -c < "$G/warns-baseline-nodefault.txt"); echo "doc-nodefault.log exit=$rc; rustdoc warnings: $((ct-1)), at 7f9a0fc: $((cb-1)); normalized baseline: $nb bytes; diagnostics diff exit=$d"; test $rc -eq 0 -a $rb -eq 0 -a $d -eq 0 -a $nb -gt 0 -a $((cb-1)) -eq 22 -a $((ct-1)) -eq 22'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo check --no-default-features --features crypto > "$G/check-nodefault-crypto.log" 2>&1; rc=$?; tail -5 "$G/check-nodefault-crypto.log"; echo "check-nodefault-crypto.log exit=$rc"; exit $rc'
 bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$G"; cargo test --no-default-features --features crypto --lib > "$G/test-nodefault-crypto-lib.log" 2>&1; rc=$?; grep -a -E "^test result|^error" "$G/test-nodefault-crypto-lib.log" | head -5; a=$(grep -a -E "^test result" "$G/test-nodefault-crypto-lib.log" | head -1); case "$a" in "test result: ok. 133 passed; 0 failed; 0 ignored;"*) t=ok;; *) t=BAD;; esac; echo "test-nodefault-crypto-lib.log exit=$rc; $t (${a:-no result line})"; test $rc -eq 0 -a "$t" = ok'
-bash -c 'set +e; export GIT_OPTIONAL_LOCKS=0; G=target/gates/a5-1; mkdir -p "$G"; { git diff --name-only 7f9a0fc; git ls-files --others --exclude-standard; } | sort > "$G/changed.txt"; printf "%s\n" CHANGELOG.md book/src/api/audit.md book/src/api/crypto.md book/src/guide/crdt.md docs/adr/0004-token-lifecycle-audit.md docs/plans/contracts/2026-12-15-A5-token-lifecycle-audit.md src/audit.rs src/crdt.rs src/crypto.rs tests/token_lifecycle_audit.rs | sort > "$G/expected.txt"; diff "$G/expected.txt" "$G/changed.txt" > "$G/tree-unexpected.txt"; t=$?; printf "%s  %s\n" be33e4d115a8a2232a72a9be83812ba40031bfd173d4223bdec8c83656d815f5 CHANGELOG.md fee432df3f9a8da93c3b9e55b6b6506e4968a8df9f1a6ce6863d6c0778b19a2b book/src/api/audit.md 7f20156e9152c8a4836f8d5a9f01e49719c4fc0c93bd648dc381542cc918aa90 book/src/api/crypto.md d08f031e27e32cc8eca932bfa74e087401830322147c0a1cb0ac176946dfc99f book/src/guide/crdt.md 84480269bd6a8ca124457336e35f40a20a0725f4ae69c8513f253e6c4bfd3297 docs/adr/0004-token-lifecycle-audit.md 497dd8fc62aeb9e17ea0daa9abe90b44d0ecb28ab6e7c8454491795068f51cca src/audit.rs b82ee918c5f3ca835d7bda36ce24d50da3a71c3dd690c8f41b2c364e7b1b9e87 src/crdt.rs 8ba5d25db35cdaaa24f01efb477ed04a93e0fbcba0231d062836fcb0e72cb1f5 src/crypto.rs b2b5c6736894cac85aee10ce0dcb2896a1be62ca2bf9d64240104040f82f3dfc tests/token_lifecycle_audit.rs | sha256sum -c --quiet > "$G/tree-hashes.txt" 2>&1; h=$?; echo "tree against 7f9a0fc: changed paths are exactly the contract and its nine files=$t (0 = yes); their bytes are the contract=$h (0 = yes, 9 of 9)"; test $t -eq 0 -a $h -eq 0'
+bash -c 'set +e; export GIT_OPTIONAL_LOCKS=0; G=target/gates/a5-1; mkdir -p "$G"; { git -c core.quotePath=false diff --name-only 7f9a0fc; git -c core.quotePath=false ls-tree -r -z --name-only 7f9a0fc | while IFS= read -r -d "" p; do { [ -f "$p" ] && git cat-file -p "7f9a0fc:$p" | cmp -s - "$p"; } || echo "$p"; done; git -c core.quotePath=false ls-files --others --exclude-standard; } | sort -u > "$G/changed.txt"; printf "%s\n" CHANGELOG.md book/src/api/audit.md book/src/api/crypto.md book/src/guide/crdt.md docs/adr/0004-token-lifecycle-audit.md docs/plans/contracts/2026-12-15-A5-token-lifecycle-audit.md src/audit.rs src/crdt.rs src/crypto.rs tests/token_lifecycle_audit.rs | sort > "$G/expected.txt"; diff "$G/expected.txt" "$G/changed.txt" > "$G/tree-unexpected.txt"; t=$?; printf "%s  %s\n" be33e4d115a8a2232a72a9be83812ba40031bfd173d4223bdec8c83656d815f5 CHANGELOG.md fee432df3f9a8da93c3b9e55b6b6506e4968a8df9f1a6ce6863d6c0778b19a2b book/src/api/audit.md 7f20156e9152c8a4836f8d5a9f01e49719c4fc0c93bd648dc381542cc918aa90 book/src/api/crypto.md d08f031e27e32cc8eca932bfa74e087401830322147c0a1cb0ac176946dfc99f book/src/guide/crdt.md 84480269bd6a8ca124457336e35f40a20a0725f4ae69c8513f253e6c4bfd3297 docs/adr/0004-token-lifecycle-audit.md 497dd8fc62aeb9e17ea0daa9abe90b44d0ecb28ab6e7c8454491795068f51cca src/audit.rs b82ee918c5f3ca835d7bda36ce24d50da3a71c3dd690c8f41b2c364e7b1b9e87 src/crdt.rs 8ba5d25db35cdaaa24f01efb477ed04a93e0fbcba0231d062836fcb0e72cb1f5 src/crypto.rs b2b5c6736894cac85aee10ce0dcb2896a1be62ca2bf9d64240104040f82f3dfc tests/token_lifecycle_audit.rs | sha256sum -c --quiet > "$G/tree-hashes.txt" 2>&1; h=$?; echo "tree against 7f9a0fc: changed paths are exactly the contract and its nine files=$t (0 = yes); their bytes are the contract=$h (0 = yes, 9 of 9)"; test $t -eq 0 -a $h -eq 0'
 ```
 
 Green is the **compound gate's** exit status. A producer's own status is
@@ -2868,11 +2868,19 @@ Reconciliation:
   — `src/audit.rs`, `src/crypto.rs`, `src/crdt.rs`,
   `tests/token_lifecycle_audit.rs`, ADR-0004, the two book API pages, the
   CRDT guide page and the CHANGELOG — must have exactly the SHA-256 the gate
-  lists, and `git diff --name-only 7f9a0fc` together with the untracked files
-  must name exactly those nine and the contract itself, nothing else. One
-  number per file, compared exactly: no substituted example, no added
+  lists; every file tracked at `7f9a0fc` is compared byte for byte with the
+  commit; and the paths that differ, together with the untracked files, must
+  be exactly those nine and the contract itself, nothing else. The byte
+  comparison is there because `git diff` trusts an index flag:
+  `git update-index --skip-worktree` hides a modified file from it (the
+  author tried this on `src/lib.rs` before dispatch, and gate 18 as first
+  written stayed green). A flag lives in `.git`, not in the tree. `git diff`
+  is kept only for what the comparison of bytes cannot see, a mode change.
+  One number per file, compared exactly: no substituted example, no added
   attribute, no comment wrapper, no touched file outside the contract can
-  pass it. This is what "verbatim" means, made checkable. The contract itself
+  pass it. A file ignored by `.gitignore`, or by an exclusion configured
+  outside the tree, is not seen — at `7f9a0fc` the ignored paths are only
+  `/target`, `/book/book/` and `.netlify/`, none of them built. This is what "verbatim" means, made checkable. The contract itself
   is in the list but not hashed, since it cannot contain its own digest; it
   is the document under review. The digests are those of the tree as
   `cargo fmt` leaves it under `rustc 1.102.0-nightly (6181cc4f0 2026-11-28)`;
@@ -3081,6 +3089,7 @@ came from.
 | 7 P3 | B18 and B19 were said to be killed by the example; only U3 kills them | read | rows corrected | — |
 | 8 P3 | Editorial: "Two unit tests" (U3 omitted), the B-range short of B18–B19, a duplicated clause | read | corrected | — |
 | 9 P3 | The author's applied tree differed from the contract's by seven blank lines, so its digests were not the contract's | the reviewer's nine digests against mine: one file differed per site | the apply script keeps each block's following blank line; the nine digests now equal the reviewer's two independent applications' | gate 18's list |
+| 10 | (the author's own, found attacking gate 18 before dispatch) `git update-index --skip-worktree` hid a modified `src/lib.rs` from the path set | reproduced in a clone: `git diff --name-only 7f9a0fc` printed nothing | gate 18 compares every tracked file's bytes with the commit | gate 18 |
 
 ## Appendix — mutation inventory
 
@@ -3239,17 +3248,26 @@ and was removed rather than renumbered.
 | B17 | `None` keyed on an empty capability name | killed | T26 |
 | P12 | reported `Expired` only for a past-expiry grant with a mismatched issuer | killed | T5 |
 
-Author-side result on revision 7: **18/18 gates green** in both colour modes on
-the applied tree; **eleven bites, each restored and the tree then proven
-byte-identical**. B16 with the folded example turns gates 2–6 and 18 red.
-The reviewer's probe 713, replayed from their own patch, leaves gate 14 green
-and turns gate 18 red — gate 14 no longer claims to see it. Probes 601,
-602, 603, 701 and 702, replayed from the reviewer's constructions, each turn
-gate 14 red. A touched file outside the contract, an untracked file and a
-missing blank line each turn gate 18 red; an edit to the contract file itself
-does not, because it is listed and not hashed (disclosed). **74 mutants: 66
-killed, 2 killed at build, 6 pinned survivors, 0 mismatches.** The reviewer's
-fifteen `BoundedText` mutants (U30–U314) were replayed from their script:
-thirteen are killed by U3, U30 is the unmutated control, and U312 survives
-because it is equivalent (B27). Gate 18 green on the applied tree is the
-proof that a second application reproduces the first byte for byte.
+Author-side result on revision 7: **18/18 gates green** in both colour modes
+on the applied tree, from a clean build; **fifteen bites, each restored and
+the tree then proven byte-identical**. B16 with the folded example turns
+gates 2–6 and 18 red. The reviewer's probe 713, replayed from their own
+patch, leaves gate 14 green and turns gate 18 red — gate 14 no longer claims
+to see it. Probes 601, 602, 603, 701 and 702, replayed from the reviewer's
+constructions, each turn gate 14 red. A touched file outside the contract,
+an untracked file and a missing blank line each turn gate 18 red; an edit to
+the contract file itself does not, because it is listed and not hashed
+(disclosed). In a clone with its own index, a modified `src/lib.rs` hidden
+behind `git update-index --skip-worktree` or `--assume-unchanged`, a deleted
+tracked file and a mode change each turn gate 18 red, while `git diff
+--name-only` alone sees only the last two. **74 mutants: 66 killed, 2 killed
+at build, 6 pinned survivors, 0 mismatches.** The reviewer's fifteen
+`BoundedText` mutants (U30–U314) were replayed from their script: thirteen
+are killed by U3, U30 is the unmutated control, and U312 survives because it
+is equivalent (B27). Gate 18 green on the applied tree is the proof that a
+second application reproduces the first byte for byte. One more thing went
+wrong and is worth recording: the first bite run restored the tree with
+timestamps preserved, and three gates then reported a mutant's failure on a
+tree that was byte-identical to the contract's — cargo had reused what it
+built from the mutant (rule 13). The gates were cleaned and every verdict
+above was taken again from a rebuilt artifact.
