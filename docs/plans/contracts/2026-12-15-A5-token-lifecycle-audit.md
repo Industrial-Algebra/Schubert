@@ -4,10 +4,12 @@
 **Branch:** `feature/A5-token-lifecycle-audit` (off `develop` @ `7f9a0fc`)
 **Sprint item:** Workstream A, item A5 (`docs/plans/2026-09-14-v0.6.0-sprint-plan.md`)
 **Record:** ADR-0004 (`docs/adr/0004-token-lifecycle-audit.md`, written by this unit)
-**Revision:** 2. Rewritten after contract review round 1 (gpt-6.3-astra, thinking
-high), which returned `NEEDS-REVISION — 3 P1 / 7 P2 / 2 P3`. Every finding was
-reproduced on the revision-1 tree before it was adopted; none was rejected.
-What changed and why is in [Revision 2 notes](#revision-2-notes).
+**Revision:** 3. Revision 2 followed contract review round 1 (gpt-6.3-astra,
+thinking high: `NEEDS-REVISION — 3 P1 / 7 P2 / 2 P3`); revision 3 follows the
+convergence round 2 (`NEEDS-REVISION — 2 P1 / 7 P2 / 4 P3`). Every finding of
+both rounds was reproduced on the tree under review before it was adopted;
+none was rejected. What changed and why: [Revision 2 notes](#revision-2-notes),
+[Revision 3 notes](#revision-3-notes).
 
 ## Unit / Depends on / Followed by
 
@@ -21,8 +23,9 @@ What changed and why is in [Revision 2 notes](#revision-2-notes).
 is issued, refused by policy, denied as expired, or tombstoned, and nothing is
 recorded. This unit makes the components that decide those transitions offer
 each one to an injected sink, with the same two rules the decision audit
-already keeps: the outcome is decided first, and a failing sink changes
-nothing. With no sink installed nothing is offered and no outcome changes.
+already keeps: the outcome is decided first, and a failing sink changes no
+result. With no sink installed nothing is offered, no outcome changes, and
+no event payload is built.
 
 An event repeats text that comes from the caller — a grant's claimed
 principal, a policy request — and a caller can hand the crate a grant of any
@@ -133,7 +136,7 @@ wins.
 //! or the grant CRDT — offers every transition it decides to the sink as a
 //! `TokenEvent`: issued, denied (expired or invalid), refused by policy,
 //! revoked, and every tombstone check. There too the outcome is decided first,
-//! and a failing sink changes nothing.
+//! and a failing sink changes no result.
 ```
 
 `TokenAuditSink` is plain code here on purpose. The module docs are not
@@ -249,12 +252,37 @@ impl BoundedText {
     /// [`head_of`](Self::head_of) of `value` as it renders, without rendering
     /// all of it first: only the head is ever built.
     ///
+    /// The result is a prefix of the rendered text. A `Display` hands its text
+    /// over in pieces, and once one piece has been cut — a character that does
+    /// not fit is left out whole — nothing after it is kept, whatever would
+    /// still fit.
+    ///
+    /// Only the kept bytes are built, which presumes the `Display` streams its
+    /// text instead of building it first. The errors grant verification
+    /// returns do.
+    ///
     /// # Examples
     ///
     /// ```
     /// # use schubert::audit::BoundedText;
     /// let rendered = BoundedText::head_of_rendered(&format_args!("{}-{}", "read", 7));
     /// assert_eq!(rendered, BoundedText::whole("read-7"));
+    ///
+    /// // 255 one-byte characters; then a two-byte one that does not fit; then
+    /// // a piece that would. The head ends at the cut.
+    /// struct Pieces<'a>(&'a [&'a str]);
+    /// impl core::fmt::Display for Pieces<'_> {
+    ///     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    ///         for piece in self.0 {
+    ///             f.write_str(piece)?;
+    ///         }
+    ///         Ok(())
+    ///     }
+    /// }
+    /// let long = "a".repeat(255);
+    /// let cut = BoundedText::head_of_rendered(&Pieces(&[&long, "é", "z"]));
+    /// assert_eq!(cut.text, long);
+    /// assert_eq!(cut.original_bytes, 258);
     /// ```
     pub fn head_of_rendered(value: &impl core::fmt::Display) -> Self {
         /// A writer that keeps the head of what it is given and counts the rest.
@@ -265,9 +293,15 @@ impl BoundedText {
         }
         impl core::fmt::Write for Head {
             fn write_str(&mut self, piece: &str) -> core::fmt::Result {
-                let kept = BoundedText::cut(piece, piece.len().min(self.budget));
+                let kept = BoundedText::cut(piece, self.budget);
                 self.text.push_str(&kept.text);
-                self.budget -= kept.text.len();
+                // A cut piece ends the head. Nothing after it is kept, or the
+                // head would splice together text that was never adjacent.
+                if kept.is_truncated() {
+                    self.budget = 0;
+                } else {
+                    self.budget -= kept.text.len();
+                }
                 self.original_bytes += kept.original_bytes;
                 Ok(())
             }
@@ -397,9 +431,9 @@ pub enum TokenEvent {
         principal: BoundedText,
         /// The capability the returned
         /// [`GrantDeniedByPolicy`](crate::SchubertError::GrantDeniedByPolicy)
-        /// names, as requested and cut to [`BoundedText::MAX_BYTES`]. `None`
-        /// only when the principal is absent from the policy and the request
-        /// named no capabilities.
+        /// names, as requested and cut to [`BoundedText::MAX_BYTES`] — an empty
+        /// name included. `None` only when the request named no capabilities,
+        /// which is refused only for a principal absent from the policy.
         capability: Option<BoundedText>,
         /// Wall clock when it was refused (Unix milliseconds).
         timestamp: u64,
@@ -468,7 +502,8 @@ impl TokenEvent {
 /// A sink is `Send`, `Sync`, `UnwindSafe` and `RefUnwindSafe`. The last two
 /// keep the components that hold a sink `UnwindSafe` and `RefUnwindSafe`, as
 /// they were before a sink could be installed; a sink without them does not
-/// meet the trait.
+/// meet the trait. A sink that holds a bare `dyn Fn` callback is one that does
+/// not: `dyn Fn` is not `UnwindSafe`. That is the price of the two bounds.
 ///
 /// Requires the `std` feature.
 ///
@@ -576,11 +611,12 @@ impl InMemoryAudit {
     /// # Ok::<(), schubert::SchubertError>(())
     /// ```
     pub fn token_events(&self) -> Vec<TokenEvent> {
-        // A poisoned lock still holds what was recorded before the panic.
+        // A poisoned lock still holds everything recorded before the panic:
+        // read through the poison rather than drop it.
         self.token_events
             .lock()
             .map(|events| events.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
     }
 }
 
@@ -603,6 +639,36 @@ impl TokenAuditSink for InMemoryAudit {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "std"))]
+mod token_audit_tests {
+    use super::*;
+
+    #[test]
+    fn a_poisoned_lock_still_yields_what_was_recorded() {
+        let audit = InMemoryAudit::new();
+        audit
+            .record_token(&TokenEvent::GrantRevoked {
+                nonce: [7u8; 16],
+                timestamp: 0,
+            })
+            .expect("recorded");
+
+        // Poison the lock: panic while holding it.
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = audit.token_events.lock().expect("not poisoned yet");
+            panic!("poison the lock");
+        }));
+        assert!(caught.is_err());
+        assert!(audit.token_events.lock().is_err(), "the lock is poisoned");
+
+        let events = audit.token_events();
+        assert!(matches!(
+            &events[..],
+            [TokenEvent::GrantRevoked { nonce, timestamp: 0 }] if *nonce == [7u8; 16]
+        ));
+    }
+}
 ````
 
 Notes on C1:
@@ -612,12 +678,20 @@ Notes on C1:
   emitter and the two `std` `InMemoryAudit` impls are `#[cfg(feature = "std")]`.
 - No ungated doc comment links to `TokenAuditSink`, `TokenAuditHook`,
   `AuditSink` or `emit_token_event`. Gated ones may.
-- `emit_token_event` calls its closure only inside `if let Some(sink)`. That
-  the event is *not built* without a sink is a property of this verbatim text;
-  it is not observable through the public interface and no test claims it.
+- `emit_token_event` calls its closure only inside `if let Some(sink)`, and
+  every hook site builds its payload inside that closure (C2.5, C2.9, C2.12,
+  C3.4, C3.5). That nothing is built without a sink is a property of this
+  verbatim text. No value the API returns and no event it records can show
+  the difference; only instrumentation (a counting allocator, a wrapped clock)
+  can, and this contract neither provides nor promises that. No test claims
+  it.
 - The two new `InMemoryAudit` methods take the lock without `unwrap`: a
-  poisoned lock drops the event being recorded, or yields what was recorded
-  before. The existing `records` handling (premise 13) is untouched.
+  poisoned lock drops the event being recorded, and still yields everything
+  recorded before it (unit test U2). The existing `records` handling
+  (premise 13) is untouched.
+- `head_of_rendered`'s doc example defines a `Display` that writes three
+  separate pieces. `format_args!` would not do: it merges a trailing literal
+  argument into one piece, which hides the case the example exists for.
 
 ### C2 — `src/crypto.rs`
 
@@ -802,9 +876,12 @@ Why a seam: `verify` applied `?` to the clock before reaching `verify_at`
 (premise 5), so a clock failure returned `Err` with no event. The failure
 cannot be forced through the public interface, so `verify` hands its reading
 — `Ok` or `Err` — to a private function, and C2.14 exercises the `Err` arm
-directly. The one line of wiring in `verify` is not test-observable; it is
-pinned by the verbatim text above and by `dead_code` under `-D warnings`,
-which fails the moment `verify` stops calling the seam.
+directly. The wiring in `verify` is not test-observable; the verbatim text
+above is what pins it. `dead_code` under `-D warnings` fails only if the seam
+loses every production caller — a *complete* bypass. A *partial* bypass
+(applying `?` to the clock, then passing `Ok`) is invisible to every test and
+lint, and under it a clock failure is again unreported. Read that one line as
+part of the contract's text, not as covered.
 
 **C2.9** `GrantVerifier::verify_at` — rename the existing function to
 `check_grant`, make it private, and give it this doc comment; its body is
@@ -846,26 +923,28 @@ Insert these two items immediately before it, inside the same
     }
 
     /// Offer the refusal of `grant` to the installed token-audit sink.
+    ///
+    /// Nothing — the denial's kind, the principal, the error's text — is
+    /// built unless a sink is installed.
     #[cfg(feature = "std")]
     fn offer_denial(&self, grant: &GrantToken, error: &SchubertError) {
-        let reason = denial_of(error);
-        // An expiry refusal is raised only after the signature verified
-        // (ADR-0001 rule 2): that principal is authentic and already within
-        // the wire limits. Every other refusal is raised before that, so its
-        // principal is only a claim — and of any size.
-        let principal = match &reason {
-            TokenDenial::Expired { .. } => BoundedText::whole(grant.principal.as_str()),
-            TokenDenial::Invalid { .. } => BoundedText::head_of(grant.principal.as_str()),
-        };
-        emit_token_event(
-            &self.token_audit,
-            |timestamp| TokenEvent::GrantDenied {
+        emit_token_event(&self.token_audit, |timestamp| {
+            let reason = denial_of(error);
+            // An expiry refusal is raised only after the signature verified
+            // (ADR-0001 rule 2): that principal is authentic and already
+            // within the wire limits. Every other refusal is raised before
+            // that, so its principal is only a claim — and of any size.
+            let principal = match &reason {
+                TokenDenial::Expired { .. } => BoundedText::whole(grant.principal.as_str()),
+                TokenDenial::Invalid { .. } => BoundedText::head_of(grant.principal.as_str()),
+            };
+            TokenEvent::GrantDenied {
                 principal,
                 nonce: grant.nonce,
                 reason,
                 timestamp,
-            },
-        );
+            }
+        });
     }
 ```
 
@@ -991,8 +1070,11 @@ body (the two statements `policy.may_issue(&principal, capabilities)?;` and
                 |timestamp| TokenEvent::PolicyDenied {
                     // What the request named, before any wire validation: cut.
                     principal: BoundedText::head_of(&principal),
-                    // Only an empty request by an absent principal names none.
-                    capability: (!capability.is_empty()).then(|| BoundedText::head_of(&capability)),
+                    // `None` only for an empty request — refused only for a
+                    // principal absent from the policy — never for an empty
+                    // name: that is a capability the request did name.
+                    capability: (!capabilities.is_empty())
+                        .then(|| BoundedText::head_of(&capability)),
                     timestamp,
                 },
             );
@@ -1057,6 +1139,7 @@ function has a catch-all arm.)
 closes the module, which is the last line of the file):
 
 ```rust
+    #[cfg(feature = "std")]
     #[test]
     fn a_clock_failure_is_refused_and_reported_once() {
         use crate::audit::{BoundedText, InMemoryAudit, TokenDenial, TokenEvent};
@@ -1074,11 +1157,11 @@ closes the module, which is the last line of the file):
             )
             .expect("issued");
 
-        // A reading taken from before the epoch: now is after it, so this is
-        // an `Err` on any machine.
+        // Two fixed instants, the earlier asked about the later: an `Err` with
+        // no clock read anywhere, so the same on every machine and every clock.
         let unreadable = UNIX_EPOCH
-            .duration_since(SystemTime::now())
-            .expect_err("now is after the epoch");
+            .duration_since(UNIX_EPOCH + std::time::Duration::from_secs(1))
+            .expect_err("the epoch does not come after itself");
 
         let error = verifier
             .verify_with_clock(&grant, Err(unreadable))
@@ -1111,6 +1194,9 @@ Notes on C2:
   failure is still an `Err`.
 - `issue_grant(alice, &[read])`-style helpers are not used in C2.14; it is
   self-contained.
+- C2.14's test is `#[cfg(feature = "std")]`. The test module of
+  `src/crypto.rs` also compiles without `std` (gate 17), where the builder it
+  uses does not exist.
 
 ### C3 — `src/crdt.rs`
 
@@ -1486,7 +1572,7 @@ fn every_other_denial_is_reported_as_invalid_with_the_bounded_error_text() {
         "a grant signed by another issuer",
         "issuer key",
         CapabilityIssuer::from_seed([8u8; 32])
-            .issue_grant(alice(), &[read()])
+            .issue_grant_with_options(alice(), &[read()], options(8, Some(100)))
             .expect("issued"),
     )];
     {
@@ -1554,6 +1640,7 @@ fn every_other_denial_is_reported_as_invalid_with_the_bounded_error_text() {
         let before = millis();
         let error = verifier.verify_at(token, 250).expect_err("denied");
         let after = millis();
+        assert_eq!(token.expires_at, Some(100), "{what}: every case claims expiry 100");
         assert!(
             !matches!(error, SchubertError::GrantExpired { .. }),
             "{what}: asked about at 250, an invalid grant is not an expired one"
@@ -2171,6 +2258,38 @@ fn a_policy_denial_carries_at_most_the_bound_of_what_was_requested() {
     assert_eq!(events[0].timestamp(), *timestamp);
 }
 
+#[cfg(feature = "policy")]
+#[test]
+fn a_policy_denial_for_an_empty_capability_name_still_names_it() {
+    // `CapabilityId::new("")` is refused, but the id type deserializes
+    // without that check (`policy` enables `serde`), so a request can carry
+    // an empty name. It is still a capability the request named.
+    let audit = Arc::new(InMemoryAudit::new());
+    let issuer = CapabilityIssuer::from_seed([9u8; 32]).with_token_audit_sink(audit.clone());
+    let unnamed: CapabilityId = serde_json::from_str("\"\"").expect("an empty id deserializes");
+    assert_eq!(unnamed.as_str(), "");
+
+    let refused = under_policy(&issuer, alice(), &[(unnamed, vec![1])]);
+
+    assert!(matches!(
+        &refused,
+        Err(SchubertError::GrantDeniedByPolicy { principal, capability })
+            if principal == "alice" && capability.is_empty()
+    ));
+    let events = audit.token_events();
+    let [TokenEvent::PolicyDenied { principal, capability, .. }] = &events[..] else {
+        panic!("expected one PolicyDenied, got {events:?}");
+    };
+    assert_eq!(principal, &BoundedText::whole("alice"));
+    assert_eq!(
+        capability.as_ref(),
+        Some(&BoundedText {
+            text: String::new(),
+            original_bytes: 0
+        })
+    );
+}
+
 ````
 
 Notes on C4 (binding, they resolve the places a literal transcription could
@@ -2250,11 +2369,13 @@ The token layer reports its lifecycle through a second, separate sink:
 
 ## Consequences
 
-- With no sink installed nothing is offered and no outcome changes — the
-  components behave exactly as before. (The event closure is not even called;
-  that is a property of the code, not something a test can observe.)
-- Denial events carry unverified principal strings, cut to 256 bytes by the
-  crate; a sink must still escape them.
+- With no sink installed nothing is offered, no outcome changes, and no
+  event payload is built — the components behave exactly as before. (No
+  returned value or recorded event can show the last part; only
+  instrumentation can, and nothing here promises it.)
+- `Invalid` denials carry unverified principal strings, cut to 256 bytes by
+  the crate; a sink must still escape them. `Expired` denials carry the
+  authentic principal whole.
 - Event timestamps come from the crate's clock and are `0` where it has no
   reading: on wasm32, or when the system clock is before the epoch.
 - `Debug` output of the three audited types gains a `token_audit` field that
@@ -2265,6 +2386,9 @@ The token layer reports its lifecycle through a second, separate sink:
   repeats the event and advances the caller's version vector, as it always
   did; the audit adds no second effect.
 - `TokenAuditSink` requires the `std` feature, as `AuditSink` does.
+- A sink must also be `UnwindSafe` and `RefUnwindSafe`, which a sink holding
+  a bare `dyn Fn` callback is not. That is what keeps the three audited types
+  `UnwindSafe` and `RefUnwindSafe` with or without a sink installed.
 
 ## References
 
@@ -2308,7 +2432,7 @@ let state = CrdtState::new(2, 4)?.with_token_audit_sink(audit.clone());
 | `GrantRevoked` | `CrdtState::revoke_grant` | each call, even if the tombstone already existed |
 | `RevocationChecked` | `CrdtState::is_grant_revoked` | each call, whichever way it answered |
 
-Three rules, the first two shared with the decision audit
+Four rules, the first two shared with the decision audit
 ([ADR-0004](https://github.com/Industrial-Algebra/Schubert/blob/develop/docs/adr/0004-token-lifecycle-audit.md)):
 
 - **After the outcome.** A sink can neither cause nor prevent what it records.
@@ -2374,13 +2498,15 @@ as the **first** item of that list:
 
 ## Tests
 
-Two layers. In `src/crypto.rs`, one unit test (U1) drives the private clock
-seam. In `tests/token_lifecycle_audit.rs` (C4), 25 integration tests — every
-assertion through the public interface — plus 12 doc tests: ten run under
-default features (nine in `src/audit.rs`, one in `src/crdt.rs`) and two, in
-`src/crypto.rs`, only with `crypto`. Six of the `audit.rs` examples need no
-`std` at all. Each test below lists every assertion it makes; a test that
-omits one is not the contract's test.
+Three layers. Two unit tests sit beside the code they exercise — U2 in
+`src/audit.rs`, U1 in `src/crypto.rs` — because what they drive is private: a
+poisoned lock, and the clock seam. In `tests/token_lifecycle_audit.rs` (C4),
+26 integration tests make every other assertion through the public interface.
+Around them 12 doc tests: ten run under default features (nine in
+`src/audit.rs`, one in `src/crdt.rs`) and two, in `src/crypto.rs`, only with
+`crypto`. Six of the `audit.rs` examples need no `std` at all. Each test
+below lists every assertion it makes; a test that omits one is not the
+contract's test.
 
 | # | Test | Gate | Asserts |
 |---|---|---|---|
@@ -2388,7 +2514,7 @@ omits one is not the contract's test.
 | T2 | `every_grant_issuance_path_reports_exactly_one_event` | — | for each of `issue_grant`, `issue_grant_with_expiry`, `issue_grant_with_options`: exactly one event, `GrantIssued`, `principal == alice`, `nonce == token.nonce`, `expires_at == token.expires_at`; `issue_grant` → `None`; `issue_grant_with_expiry(100)` → `Some(100)` |
 | T3 | `a_refused_issuance_reports_nothing` | — | `issue_grant` refuses a `[300]` partition, a `[1, 2]` partition, and a 256-element partition (`Err(InvalidGrantPartition { .. })`), and a 65,536-byte principal, 65,536 capabilities, and a 65,536-byte capability id (`Err(CryptoVerificationFailed(_))`); all six are `Err`; no events — one input for each of the function's six leaf refusal branches (three in the wire-limit check, three in the partition check) |
 | T4 | `an_expired_grant_is_reported_once_with_both_instants` | — | `verify_at(token, 250)` → `Err(GrantExpired { expires_at: 100, now: 250 })`; one event; `GrantDenied` with `principal == BoundedText::whole("alice")`, `nonce == [7;16]`, `reason == Expired { expires_at: 100, now: 250 }`, `before <= timestamp <= after`, `timestamp()` equals the field |
-| T5 | `every_other_denial_is_reported_as_invalid_with_the_bounded_error_text` | — | nine invalid grants — another issuer's signature, a corrupted signature, a 10-byte signature, a `[300]` partition, a `[1, 2]` partition, a 256-element partition, a 65,536-byte claimed principal, a 65,536-byte claimed capability id, 65,536 claimed capabilities — each claiming expiry 100 and **asked about at 250**: `verify_at` is `Err(e)`, `e` is not `GrantExpired`, `e`'s text contains the fragment naming its branch (and a partition case's `e.partition` is the claimed one); one event; `GrantDenied` with `principal == head(token.principal)`, `nonce == token.nonce`, `reason == Invalid { head(e.to_string()) }`, `before <= timestamp <= after`, `timestamp()` equals the field |
+| T5 | `every_other_denial_is_reported_as_invalid_with_the_bounded_error_text` | — | nine invalid grants — another issuer's signature, a corrupted signature, a 10-byte signature, a `[300]` partition, a `[1, 2]` partition, a 256-element partition, a 65,536-byte claimed principal, a 65,536-byte claimed capability id, 65,536 claimed capabilities — each issued with expiry 100 (`token.expires_at == Some(100)` is asserted) and **asked about at 250**: `verify_at` is `Err(e)`, `e` is not `GrantExpired`, `e`'s text contains the fragment naming its branch (and a partition case's `e.partition` is the claimed one); one event; `GrantDenied` with `principal == head(token.principal)`, `nonce == token.nonce`, `reason == Invalid { head(e.to_string()) }`, `before <= timestamp <= after`, `timestamp()` equals the field |
 | T6 | `verify_reports_once_not_twice` | — | `verify(token)` → `GrantExpired { expires_at: 100, now }` with `now >= 100`; exactly one event |
 | T7 | `a_passing_grant_is_not_reported` | — | `verify_at(token, 99)` is `Ok` and `verified.token() == &token`; `verify(token)` is `Ok`; no events |
 | T8 | `a_denial_reports_the_claimed_principal_of_an_unverified_token` | — | after `token.principal = mallory`: `verify_at(token, 0)` is `Err`; one event; `GrantDenied` with `principal == BoundedText::whole("mallory")` and not truncated, `nonce == [7;16]`, `reason == Invalid { head(e.to_string()) }`, `before <= timestamp <= after` |
@@ -2411,22 +2537,34 @@ omits one is not the contract's test.
 | T25 | `a_policy_denial_carries_at_most_the_bound_of_what_was_requested` | policy | a request naming a 300-byte principal and a 300-byte capability id: result is `Err(GrantDeniedByPolicy { .. })` with both strings 300 bytes; one event; `PolicyDenied` with `principal.text.len() == 256` (a literal), `principal.original_bytes == 300`, truncated; `capability` likewise `Some(…)` with a literal `256`; `before <= timestamp <= after`; `timestamp()` equals the field |
 | U1 | `a_clock_failure_is_refused_and_reported_once` (in `src/crypto.rs`) | crypto | a clock reading taken before the epoch is `Err`; `verify_with_clock(grant, Err(..))` is `Err(CryptoVerificationFailed(text))` with `text` starting `clock error:`; one event; `GrantDenied` with `principal == head_of("alice")`, `nonce == grant.nonce`, `reason == Invalid` starting `crypto verification failed: clock error:` and not truncated |
 
+| U2 | `a_poisoned_lock_still_yields_what_was_recorded` (in `src/audit.rs`) | — | after recording one event and panicking while holding the lock: the lock is poisoned; `token_events()` still returns exactly that event |
+| T26 | `a_policy_denial_for_an_empty_capability_name_still_names_it` | policy | an empty `CapabilityId` deserialized from JSON (`as_str() == ""`) is requested for `alice`: result is `Err(GrantDeniedByPolicy { principal: "alice", capability: "" })`; one event; `PolicyDenied` with `principal == whole("alice")` and `capability == Some({ text: "", original_bytes: 0 })` |
+
 In the table, `whole(..)` and `head(..)` are `BoundedText::whole` and the
 test's own re-statement of `BoundedText::head_of` (a cut on a character
 boundary, with the original length) — the library's cut is pinned by the five
 `BoundedText` doc tests and by the explicit numbers in T18, T19, T20 and T25.
 
-Three guarantees are **not** claimed as tested, because no public observation
-distinguishes them; they are properties of the verbatim contract text and are
-pinned by it and by review:
+Five guarantees are **not claimed as tested**. For each, no value the API
+returns and no event it records differs between the contract and its
+violation; they are properties of the verbatim contract text, pinned by it
+and by review. Each can be told apart only by instrumentation — a counting
+allocator, a wrapped clock read — which this contract neither provides nor
+promises, so none is called "unobservable" without that qualification:
 
-- an event is not *built* without a sink (C1.4: the closure runs only inside
-  the `if let`);
+- an event payload is not *built* without a sink (C1.4: the closure runs only
+  inside the `if let`; every hook site builds inside the closure);
 - `GrantIssued` is offered after signing (C2.5), and a denial after its
-  refusal is decided (C2.9) — a panicking sink cannot reveal either, since the
-  caller never gets the token or the error either way;
-- `verify` routes through the clock seam (C2.8) — covered by `dead_code` under
-  `-D warnings`, which fails the moment it does not.
+  refusal is decided (C2.9) — a panicking sink cannot reveal either through a
+  returned value or a recorded event, since the caller never gets the token or
+  the error either way;
+- `verify` routes through the clock seam (C2.8). `dead_code` under
+  `-D warnings` fails on a *complete* bypass, where the seam loses every
+  production caller. A *partial* bypass — applying `?` and then passing `Ok`
+  — passes every test and lint (review round 2 showed both), so the wiring is
+  covered by the verbatim text alone;
+- `denial_of` stays exhaustive rather than collapsing to a catch-all (C2.10),
+  and `InMemoryAudit::record_token` does not `unwrap` its lock (C1.4).
 
 ## Constraints
 
@@ -2440,17 +2578,24 @@ pinned by it and by review:
   `InMemoryAudit` methods take the lock without one, and the existing
   `records` handling is not touched.
 - Every new public item has a doc comment with a summary line; every new
-  public function — trait methods included — has a runnable `# Examples`
-  block, and every fallible one a `# Errors` section.
+  public function compiled under `std` — trait methods included — has a
+  runnable `# Examples` block, and every fallible one a `# Errors` section.
+  One new function is not: the `no_std` twin of `InMemoryAudit::token_events`
+  has no example, because no doctest runs without `std`; its `std` twin
+  carries the example for both.
 - Doc examples that need `crypto` live on items inside `src/crypto.rs`, which
   is only compiled with that feature — nothing in `src/audit.rs` or
   `src/crdt.rs` may link to or name a `crypto` item as an intra-doc link.
-- The `std`-feature-off configuration must compile **and its docs and
-  doctests must not regress**: every item that names `TokenAuditSink`,
-  `TokenAuditHook`, `emit_token_event`, or `offer_denial` is
-  `#[cfg(feature = "std")]`, field initializers included; no ungated doc
-  comment links to a `std`-gated item; every doctest in `src/audit.rs` runs
-  without `std`.
+- The `std`-feature-off configuration must compile — library and unit tests
+  alike — **and its docs and doctests must not regress**: every item that
+  names `TokenAuditSink`, `TokenAuditHook`, `emit_token_event`, or
+  `offer_denial` is `#[cfg(feature = "std")]`, field initializers included,
+  and so is every test that uses one of them. This unit adds no ungated doc
+  comment that links to a `std`-gated item (the two pre-existing links to
+  `AuditSink` in `src/audit.rs` are baseline and stay). Of the doctests this
+  unit adds to `src/audit.rs`, the six that need no sink run without `std`;
+  the three that need one sit on `std`-gated items and are not compiled
+  without it.
 - No wire-format, signature, or error-enum change. `SchubertError` gains no
   variant. `GrantPolicy::may_issue`'s public behavior is unchanged.
 - Files out of bounds are listed under **Files**.
@@ -2463,21 +2608,22 @@ every retry of that gate (a retry never overwrites the failed attempt's log).
 
 ```bash
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo fmt --all > "$G/fmt.log" 2>&1 && cargo fmt --all --check >> "$G/fmt.log" 2>&1; rc=$?; tail -5 "$G/fmt.log"; echo "fmt.log exit=$rc"; exit $rc'
-bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test > "$G/test.log" 2>&1; rc=$?; grep -E "test result|FAILED|error|skipping|ignored|Running" "$G/test.log" | tail -40; grep -E "\.\.\. ignored" "$G/test.log" | grep -vE "axum::AuthPrincipal \(line 49\)|composition \(line 22\)|check_batch \(line 720\)|src/lib.rs - axum \(line 137\)" > "$G/ignored-unexpected.txt"; u=$(wc -l < "$G/ignored-unexpected.txt"); echo "test.log exit=$rc; newly ignored=$u"; test $rc -eq 0 -a $u -eq 0'
-bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test --features serde > "$G/test-serde.log" 2>&1; rc=$?; grep -E "test result|FAILED|error|skipping|ignored|Running" "$G/test-serde.log" | tail -40; grep -E "\.\.\. ignored" "$G/test-serde.log" | grep -vE "axum::AuthPrincipal \(line 49\)|composition \(line 22\)|check_batch \(line 720\)|src/lib.rs - axum \(line 137\)" > "$G/ignored-unexpected-serde.txt"; u=$(wc -l < "$G/ignored-unexpected-serde.txt"); echo "test-serde.log exit=$rc; newly ignored=$u"; test $rc -eq 0 -a $u -eq 0'
-bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test --features crypto > "$G/test-crypto.log" 2>&1; rc=$?; grep -E "test result|FAILED|error|skipping|ignored|Running" "$G/test-crypto.log" | tail -40; grep -E "\.\.\. ignored" "$G/test-crypto.log" | grep -vE "axum::AuthPrincipal \(line 49\)|composition \(line 22\)|check_batch \(line 720\)|src/lib.rs - axum \(line 137\)" > "$G/ignored-unexpected-crypto.txt"; u=$(wc -l < "$G/ignored-unexpected-crypto.txt"); echo "test-crypto.log exit=$rc; newly ignored=$u"; test $rc -eq 0 -a $u -eq 0'
-bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test --features crypto,policy > "$G/test-crypto-policy.log" 2>&1; rc=$?; grep -E "test result|FAILED|error|skipping|ignored|Running" "$G/test-crypto-policy.log" | tail -40; grep -E "\.\.\. ignored" "$G/test-crypto-policy.log" | grep -vE "axum::AuthPrincipal \(line 49\)|composition \(line 22\)|check_batch \(line 720\)|src/lib.rs - axum \(line 137\)" > "$G/ignored-unexpected-crypto-policy.txt"; u=$(wc -l < "$G/ignored-unexpected-crypto-policy.txt"); echo "test-crypto-policy.log exit=$rc; newly ignored=$u"; test $rc -eq 0 -a $u -eq 0'
-bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test --all-features > "$G/test-all.log" 2>&1; rc=$?; grep -E "test result|FAILED|error|skipping|ignored|Running" "$G/test-all.log" | tail -40; grep -E "\.\.\. ignored" "$G/test-all.log" | grep -vE "axum::AuthPrincipal \(line 49\)|composition \(line 22\)|check_batch \(line 720\)|src/lib.rs - axum \(line 137\)" > "$G/ignored-unexpected-all.txt"; u=$(wc -l < "$G/ignored-unexpected-all.txt"); echo "test-all.log exit=$rc; newly ignored=$u"; test $rc -eq 0 -a $u -eq 0'
+bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test > "$G/test.log" 2>&1; rc=$?; grep -E "test result|FAILED|error|skipping|ignored|Running" "$G/test.log" | tail -40; grep -E "\.\.\. ignored" "$G/test.log" | grep -vxE "test src/axum.rs - axum::AuthPrincipal \(line 49\) \.\.\. ignored|test src/composition.rs - composition \(line 22\) \.\.\. ignored|test src/controller.rs - controller::AccessController::check_batch \(line 720\) \.\.\. ignored|test src/lib.rs - axum \(line 137\) \.\.\. ignored" > "$G/ignored-unexpected-test.txt"; u=$(wc -l < "$G/ignored-unexpected-test.txt"); echo "test.log exit=$rc; newly ignored=$u"; test $rc -eq 0 -a $u -eq 0'
+bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test --features serde > "$G/test-serde.log" 2>&1; rc=$?; grep -E "test result|FAILED|error|skipping|ignored|Running" "$G/test-serde.log" | tail -40; grep -E "\.\.\. ignored" "$G/test-serde.log" | grep -vxE "test src/axum.rs - axum::AuthPrincipal \(line 49\) \.\.\. ignored|test src/composition.rs - composition \(line 22\) \.\.\. ignored|test src/controller.rs - controller::AccessController::check_batch \(line 720\) \.\.\. ignored|test src/lib.rs - axum \(line 137\) \.\.\. ignored" > "$G/ignored-unexpected-test-serde.txt"; u=$(wc -l < "$G/ignored-unexpected-test-serde.txt"); echo "test-serde.log exit=$rc; newly ignored=$u"; test $rc -eq 0 -a $u -eq 0'
+bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test --features crypto > "$G/test-crypto.log" 2>&1; rc=$?; grep -E "test result|FAILED|error|skipping|ignored|Running" "$G/test-crypto.log" | tail -40; grep -E "\.\.\. ignored" "$G/test-crypto.log" | grep -vxE "test src/axum.rs - axum::AuthPrincipal \(line 49\) \.\.\. ignored|test src/composition.rs - composition \(line 22\) \.\.\. ignored|test src/controller.rs - controller::AccessController::check_batch \(line 720\) \.\.\. ignored|test src/lib.rs - axum \(line 137\) \.\.\. ignored" > "$G/ignored-unexpected-test-crypto.txt"; u=$(wc -l < "$G/ignored-unexpected-test-crypto.txt"); echo "test-crypto.log exit=$rc; newly ignored=$u"; test $rc -eq 0 -a $u -eq 0'
+bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test --features crypto,policy > "$G/test-crypto-policy.log" 2>&1; rc=$?; grep -E "test result|FAILED|error|skipping|ignored|Running" "$G/test-crypto-policy.log" | tail -40; grep -E "\.\.\. ignored" "$G/test-crypto-policy.log" | grep -vxE "test src/axum.rs - axum::AuthPrincipal \(line 49\) \.\.\. ignored|test src/composition.rs - composition \(line 22\) \.\.\. ignored|test src/controller.rs - controller::AccessController::check_batch \(line 720\) \.\.\. ignored|test src/lib.rs - axum \(line 137\) \.\.\. ignored" > "$G/ignored-unexpected-test-crypto-policy.txt"; u=$(wc -l < "$G/ignored-unexpected-test-crypto-policy.txt"); echo "test-crypto-policy.log exit=$rc; newly ignored=$u"; test $rc -eq 0 -a $u -eq 0'
+bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test --all-features > "$G/test-all.log" 2>&1; rc=$?; grep -E "test result|FAILED|error|skipping|ignored|Running" "$G/test-all.log" | tail -40; grep -E "\.\.\. ignored" "$G/test-all.log" | grep -vxE "test src/axum.rs - axum::AuthPrincipal \(line 49\) \.\.\. ignored|test src/composition.rs - composition \(line 22\) \.\.\. ignored|test src/controller.rs - controller::AccessController::check_batch \(line 720\) \.\.\. ignored|test src/lib.rs - axum \(line 137\) \.\.\. ignored" > "$G/ignored-unexpected-test-all.txt"; u=$(wc -l < "$G/ignored-unexpected-test-all.txt"); echo "test-all.log exit=$rc; newly ignored=$u"; test $rc -eq 0 -a $u -eq 0'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo clippy --all-targets -- -D warnings > "$G/clippy.log" 2>&1; rc=$?; tail -5 "$G/clippy.log"; echo "clippy.log exit=$rc"; exit $rc'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo clippy --all-targets --all-features -- -D warnings > "$G/clippy-all.log" 2>&1; rc=$?; tail -5 "$G/clippy-all.log"; echo "clippy-all.log exit=$rc"; exit $rc'
-bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; warns() { grep -E "^warning: " "$1" | grep -vE "generated [0-9]+ warnings?" | sort; }; cargo doc --no-deps > "$G/doc.log" 2>&1; rc=$?; B=$(mktemp -d); git archive 7f9a0fc | tar -x -C "$B"; (cd "$B" && cargo doc --no-deps > doc.log 2>&1); warns "$B/doc.log" > "$G/warns-baseline.txt"; warns "$G/doc.log" > "$G/warns.txt"; rm -rf "$B"; echo "doc.log exit=$rc; rustdoc warnings: $(wc -l < "$G/warns.txt"), at 7f9a0fc: $(wc -l < "$G/warns-baseline.txt")"; diff "$G/warns-baseline.txt" "$G/warns.txt"; d=$?; echo "warnings diff exit=$d (0 = same multiset as 7f9a0fc)"; test $rc -eq 0 -a $d -eq 0'
+bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; norm() { sed -n "/^warning: /,\$p" "$1" | sed -e "/generated [0-9][0-9]* warnings\?\$/,\$d" -e "s/^\( *--> [^:]*\):[0-9]*:[0-9]*\$/\1/" -e "s/^ *[0-9][0-9]* |/ |/" -e "s/\^*//g" -e "/^ *| *\$/d"; }; cargo doc --no-deps > "$G/doc.log" 2>&1; rc=$?; B=$(mktemp -d); git archive 7f9a0fc | tar -x -C "$B"; (cd "$B" && cargo doc --no-deps > doc.log 2>&1); norm "$B/doc.log" > "$G/warns-baseline.txt"; norm "$G/doc.log" > "$G/warns.txt"; bb=$(grep -oE "generated [0-9]+" "$B/doc.log" | grep -oE "[0-9]+"); rm -rf "$B"; echo "doc.log exit=$rc; rustdoc warnings: $(grep -oE "generated [0-9]+" "$G/doc.log" | grep -oE "[0-9]+"), at 7f9a0fc: $bb"; diff "$G/warns-baseline.txt" "$G/warns.txt"; d=$?; echo "diagnostics diff exit=$d (0 = identical to 7f9a0fc with line and column numbers removed)"; test $rc -eq 0 -a $d -eq 0'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps > "$G/doc-all.log" 2>&1; rc=$?; tail -5 "$G/doc-all.log"; echo "doc-all.log exit=$rc"; exit $rc'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo check --target wasm32-unknown-unknown --no-default-features > "$G/wasm-nodefault.log" 2>&1; rc=$?; tail -5 "$G/wasm-nodefault.log"; echo "wasm-nodefault.log exit=$rc"; exit $rc'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo check --target wasm32-unknown-unknown --features wasm > "$G/wasm-feature.log" 2>&1; rc=$?; tail -5 "$G/wasm-feature.log"; echo "wasm-feature.log exit=$rc"; exit $rc'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; mdbook build > "$G/mdbook.log" 2>&1; rc=$?; tail -5 "$G/mdbook.log"; echo "mdbook.log exit=$rc"; exit $rc'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test --doc --no-default-features > "$G/doc-test-nodefault.log" 2>&1; rc=$?; grep -E "^test result|\.\.\. (FAILED|ignored)" "$G/doc-test-nodefault.log"; summary=$(grep -E "^test result" "$G/doc-test-nodefault.log" | sed -E "s/; finished in [0-9.]+s$//"); known=$(grep -cE "^test src/audit.rs - audit \(line [0-9]+\) \.\.\. FAILED$" "$G/doc-test-nodefault.log"); other=$(grep -E "\.\.\. FAILED$" "$G/doc-test-nodefault.log" | grep -vcE "^test src/audit.rs - audit \(line [0-9]+\) \.\.\. FAILED$"); echo "doc-test-nodefault.log exit=$rc (red at 7f9a0fc as well); pre-existing failure=$known; any other failure=$other"; test "$summary" = "test result: FAILED. 22 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out" -a $known -eq 1 -a $other -eq 0'
-bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; warns() { grep -E "^warning: " "$1" | grep -vE "generated [0-9]+ warnings?" | sort; }; cargo doc --no-default-features --no-deps > "$G/doc-nodefault.log" 2>&1; rc=$?; B=$(mktemp -d); git archive 7f9a0fc | tar -x -C "$B"; (cd "$B" && cargo doc --no-default-features --no-deps > doc.log 2>&1); warns "$B/doc.log" > "$G/warns-baseline-nodefault.txt"; warns "$G/doc-nodefault.log" > "$G/warns-nodefault.txt"; rm -rf "$B"; echo "doc-nodefault.log exit=$rc; rustdoc warnings: $(wc -l < "$G/warns-nodefault.txt"), at 7f9a0fc: $(wc -l < "$G/warns-baseline-nodefault.txt")"; diff "$G/warns-baseline-nodefault.txt" "$G/warns-nodefault.txt"; d=$?; echo "warnings diff exit=$d (0 = same multiset as 7f9a0fc)"; test $rc -eq 0 -a $d -eq 0'
+bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; norm() { sed -n "/^warning: /,\$p" "$1" | sed -e "/generated [0-9][0-9]* warnings\?\$/,\$d" -e "s/^\( *--> [^:]*\):[0-9]*:[0-9]*\$/\1/" -e "s/^ *[0-9][0-9]* |/ |/" -e "s/\^*//g" -e "/^ *| *\$/d"; }; cargo doc --no-default-features --no-deps > "$G/doc-nodefault.log" 2>&1; rc=$?; B=$(mktemp -d); git archive 7f9a0fc | tar -x -C "$B"; (cd "$B" && cargo doc --no-default-features --no-deps > doc.log 2>&1); norm "$B/doc.log" > "$G/warns-baseline-nodefault.txt"; norm "$G/doc-nodefault.log" > "$G/warns-nodefault.txt"; bb=$(grep -oE "generated [0-9]+" "$B/doc.log" | grep -oE "[0-9]+"); rm -rf "$B"; echo "doc-nodefault.log exit=$rc; rustdoc warnings: $(grep -oE "generated [0-9]+" "$G/doc-nodefault.log" | grep -oE "[0-9]+"), at 7f9a0fc: $bb"; diff "$G/warns-baseline-nodefault.txt" "$G/warns-nodefault.txt"; d=$?; echo "diagnostics diff exit=$d (0 = identical to 7f9a0fc with line and column numbers removed)"; test $rc -eq 0 -a $d -eq 0'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo check --no-default-features --features crypto > "$G/check-nodefault-crypto.log" 2>&1; rc=$?; tail -5 "$G/check-nodefault-crypto.log"; echo "check-nodefault-crypto.log exit=$rc"; exit $rc'
+bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test --no-default-features --features crypto --lib > "$G/test-nodefault-crypto-lib.log" 2>&1; rc=$?; grep -E "^test result|^error" "$G/test-nodefault-crypto-lib.log" | head -5; echo "test-nodefault-crypto-lib.log exit=$rc"; test $rc -eq 0'
 ```
 
 Green is each producer's own exit status, echoed on the last line — never an
@@ -2485,43 +2631,55 @@ empty or filtered display.
 
 Reconciliation:
 
-- **Ignored tests.** Exactly the four revision-1-baseline doctests of premise
-  15 may report `ignored` (one of them under default features). Every test
-  gate fails on any other `ignored` line; the allow-list is matched by
-  substring because line numbers in `src/crypto.rs` and `src/crdt.rs` move.
+- **Ignored tests.** Exactly the four baseline doctests of premise 15 may
+  report `ignored` (one of them under default features). Every test gate
+  matches them as **whole lines** — source path, test name and line number,
+  nothing after `ignored` — and fails on any other `ignored` line. A test
+  ignored *with a reason* (`#[ignore = "…"]`) has a different line and fails,
+  whatever the reason says; round 2 showed a reason quoting an allow-listed
+  name passing a substring match. The four lines do not move: none of the
+  four files is edited above the doctest.
 - **Rustdoc.** Under default features `cargo doc --no-deps` is red at
   `7f9a0fc` for pre-existing reasons (premise 16), all outside this unit's
   edits. That gate therefore builds `7f9a0fc` beside the working tree and
-  requires the **same multiset of rustdoc warnings** — message text, which
-  does not depend on line numbers. A new broken link anywhere, in a file this
-  unit edits or not, changes the multiset and fails the gate. The
-  `--no-default-features` gate does the same against its own 22. The
-  all-features rustdoc gate *is* `-D warnings`: green at `7f9a0fc`, and it
-  must stay green.
-- **`std`-off doctests.** `cargo test --doc --no-default-features` is red at
-  `7f9a0fc` (premise 17). The gate requires one exact shape — 22 passed (the
-  16 at `7f9a0fc` plus the six this unit adds that need no `std`: the five
-  `BoundedText` examples and `TokenEvent::timestamp`), the one known failure,
-  1 ignored — and fails on any other failing doctest, on a doctest that stops
-  passing, or on one more ignored.
+  requires the **same diagnostics, in the same order, with line and column
+  numbers removed** — so what is compared is each warning's message, its
+  file, and the source line it quotes. A new broken link fails it. So does a
+  broken link that *moves* — removed from one doc line and added to another —
+  which a count or a bag of messages cannot see (round 2 moved one and a
+  message-multiset gate stayed green). The `--no-default-features` gate does
+  the same against its own 22. The all-features rustdoc gate *is*
+  `-D warnings`: green at `7f9a0fc`, and it must stay green.
+- **`std`-off doctests and unit tests.** `cargo test --doc
+  --no-default-features` is red at `7f9a0fc` (premise 17). The gate requires
+  one exact shape — 22 passed (the 16 at `7f9a0fc` plus the six this unit adds
+  that need no `std`: the five `BoundedText` examples and
+  `TokenEvent::timestamp`), the one known failure, 1 ignored — and fails on
+  any other failing doctest, on a doctest that stops passing, or on one more
+  ignored. `cargo test --no-default-features --features crypto --lib` is green
+  at `7f9a0fc` (132 passed) and has to stay green: the unit tests of
+  `src/crypto.rs` compile without `std`, so a test there that needs a sink
+  breaks the configuration (gate 17; revision 2 did exactly that).
 - **What ran.** The `token_lifecycle_audit` target is built and run in every
   configuration and must report **20** tests passed under `--features crypto`,
-  **25** under `--features crypto,policy` and `--all-features`, and
+  **26** under `--features crypto,policy` and `--all-features`, and
   `running 0 tests` under default features and `--features serde` (its inner
-  `#![cfg(all(feature = "crypto", feature = "std"))]`). The unit test
-  `a_clock_failure_is_refused_and_reported_once` runs in the lib target of
-  every configuration with `crypto`.
+  `#![cfg(all(feature = "crypto", feature = "std"))]`). Two unit tests run in
+  the lib target: `a_poisoned_lock_still_yields_what_was_recorded` in every
+  configuration with `std`, and `a_clock_failure_is_refused_and_reported_once`
+  in every configuration with `crypto` **and** `std` — not without `std`,
+  where its builder does not exist.
 
 Expected counts against the `7f9a0fc` baseline, as a cross-check only (the
 gate is the exit status):
 
 | Configuration | `7f9a0fc` | With this unit | Gain |
 |---|---:|---:|---|
-| default | 160 | **170** | +10 doc |
-| `--features serde` | 169 | **179** | +10 doc |
-| `--features crypto` | 231 | **264** | +20 integration, +1 unit, +12 doc |
-| `--features crypto,policy` | 263 | **301** | +25 integration, +1 unit, +12 doc |
-| `--all-features` | 338 | **376** | +25 integration, +1 unit, +12 doc |
+| default | 160 | **171** | +1 unit, +10 doc |
+| `--features serde` | 169 | **180** | +1 unit, +10 doc |
+| `--features crypto` | 231 | **265** | +20 integration, +2 unit, +12 doc |
+| `--features crypto,policy` | 263 | **303** | +26 integration, +2 unit, +12 doc |
+| `--all-features` | 338 | **378** | +26 integration, +2 unit, +12 doc |
 
 Finish with: files touched, each gate's exit line and count, and any
 ambiguity resolved and how.
@@ -2545,6 +2703,11 @@ ambiguity resolved and how.
   (`src/audit.rs`): never compiled; left as it is.
 - The pre-existing `std`-off failures of premise 17 and the 20 unresolved
   links of premise 16.
+- Bounding the rendering of a `Display` that builds its text before writing
+  it. `head_of_rendered` bounds what it *keeps*; a value whose `Display`
+  assembles a large string internally has allocated that before the writer
+  sees it. No error grant verification returns does (`SchubertError::Io`
+  wrapping a foreign error could, and is never returned there).
 
 ## Revision 2 notes
 
@@ -2570,17 +2733,47 @@ now fail if the fix were removed.
 Premises 1 and 2 also had imprecise line ranges (`68–75`, `321–333`), now
 corrected.
 
+## Revision 3 notes
+
+Round 2 (the convergence round) confirmed 5 of the 12 revision-2 amendments
+closed and reopened 7; it found 13 defects, 2 of them in code revision 2 had
+introduced. Each was reproduced on the revision-2 tree before being adopted;
+none was rejected.
+
+| # | Round-2 finding | Reproduced as | Change | Pinned by |
+|---|---|---|---|---|
+| 1 P1 | A rendered head could splice non-adjacent text: after a character that did not fit, a later piece used the leftover budget | pieces `a×255`, `é`, `z` → 256 bytes ending in `z`, not a prefix | a cut piece ends the head: the budget drops to zero and everything after is only counted | `head_of_rendered` doc example (B16) |
+| 2 P1 | A non-empty policy request could report `capability: None`: `None` was keyed on the name being empty, and an empty `CapabilityId` deserializes | `alice` requesting `""` → error names `""`, event says `None` | `None` is keyed on the request being empty (C2.12); doc of the field says so | T26 (B17) |
+| 3 P2 | New U1 broke `cargo test --no-default-features --features crypto --lib` (132 passed → E0599) | E0599 | U1 is `#[cfg(feature = "std")]`; that command is gate 17 | gate 17 |
+| 4 P2 | The clock wiring: a partial bypass passes every test and lint; U1's error came from the real clock | partial bypass: clippy 0 diagnostics, 162 + 25 tests green | U1 builds its `Err` from two fixed instants; the guarantee is narrowed — `dead_code` catches a complete bypass only, a partial one is pinned by text | C2.8 text |
+| 5 P2 | T5's other-issuer case had no expiry, so "asked about past its claimed expiry" did not hold for it | `expires_at == None` | issued with expiry 100; `Some(100)` asserted for every case | T5 (P12) |
+| 6 P2 | E11, S2 and S3 were called unobservable; a counting allocator and a wrapped clock read tell them apart | reviewer's instrumentation; accepted | "unobservable" withdrawn: no returned value or recorded event distinguishes them; instrumentation can, and is not promised | *Tests* |
+| 7 P2 | The ignore allow-list matched substrings, including a test's own reason text | `#[ignore = "…check_batch (line 720)"]` on T1 → gate green | whole-line match | test gates |
+| 8 P2 | The rustdoc gate compared a bag of messages: a broken link moved to a new doc line kept the count | moved link → 20/20, gate green | diagnostics compared with line and column numbers removed, so the quoted source line counts | gates 9, 15 |
+| 9 P2 | Constraints contradicted the code: the `no_std` `token_events` has no example; "every doctest runs without `std`"; the ban on ungated links versus the accepted baseline | read | each constraint scoped and its exception named | Constraints |
+| 10 P3 | "A poisoned read yields what was recorded before" — the code returned empty | read | read through the poison; unit test U2 | U2 (S8) |
+| 11 P3 | "A failing sink changes nothing" still in four places; the ADR generalized untrusted principals to expired denials; the book said "Three rules" and listed four | read | wording | docs |
+| 12 P3 | Sinkless denials still built the denial's kind, principal and error text | read | `offer_denial` builds inside the emitter closure, like every other hook site | C2.9 text (S9) |
+| 13 P3 | B2's kill was attributed to T4 and T19; only T19 kills it. B13 unexplained | harness output | appendix corrected | — |
+
+Round 2 also recorded two limits that are now written down rather than
+implicit: a sink holding a bare `dyn Fn` callback does not meet the trait
+(the price of the two unwind bounds), and `head_of_rendered` presumes a
+streaming `Display`.
+
 ## Appendix — mutation inventory
 
 Author-side evidence, run against the tests above on a scratch copy of the
-applied contract. A mutant counts only if it applied (its anchor matched exactly
-once) and the library compiled. **Killed** means at least one named test
-failed; **build** means a test target stopped compiling because a test
-asserts the removed property; **pinned** means no public observation can tell
-the mutant from the contract — the guarantee is a property of the verbatim
-text, listed under *Tests* as untested.
+applied contract. A mutant counts only if it applied (its anchor matched
+exactly once) and the library compiled. **Killed** means at least one named
+test failed; **build** means a test target stopped compiling because a test
+asserts the removed property; **pinned** means no value the API returns and no
+event it records differs from the contract's — the guarantee is a property of
+the verbatim text, listed under *Tests* as untested. Survival is not evidence
+of equivalence: the pinned mutants *can* be told apart by instrumentation,
+which is exactly why they are labelled pinned rather than equivalent.
 
-Three rules the harness holds itself to, each learned the hard way while
+Four rules the harness holds itself to, each learned the hard way while
 writing it:
 
 - A mutant is never scored unless the log shows a test target actually ran.
@@ -2590,10 +2783,21 @@ writing it:
   the `GrantExpired` arm of `denial_of` is a non-exhaustive-match error, so
   P2 folds that variant into the `Invalid` chain instead.
 - `cargo test` stops at the first failing target. A kill in the lib's unit
-  tests (U1) means the integration target never ran; that is still a kill.
+  tests (U1, U2) means the integration target never ran; that is still a kill
+  — and so is a unit-test target that stops compiling.
+- A doctest is named `src/audit.rs - audit::BoundedText::head_of_rendered
+  (line 261)`: spaces and all. A failure pattern that assumes a single word
+  never sees one. Revision 3's first full run reported the splice mutant B16
+  as a survivor for exactly that reason; by hand its doc example kills it.
+- A format string is not a piece boundary. `format_args!("{}é{}", a, "z")`
+  hands the writer two pieces — `a`, then `"éz"` — because the trailing
+  literal is folded in; a test for a splice needs a `Display` that writes
+  `é` and `z` separately, which is what the doc example and mutant B16 use.
 
-Author-side result on revision 2: **56 mutants — 49 killed by tests, 2 killed
-at build, 5 survive, all five pinned** (E11, S2, S3, S6, S7).
+
+
+The bound inventory runs B1–B12, B14–B15: there is no B13. It duplicated P7
+and was removed rather than renumbered.
 
 | ID | Change | Expected | Killed by |
 |---|---|---|---|
@@ -2633,7 +2837,7 @@ at build, 5 survive, all five pinned** (E11, S2, S3, S6, S7).
 | P10 | `RevocationChecked` inverts its answer | killed | T14 |
 | P11 | `GrantDenied` carries the wrong nonce | killed | T4, T5, U1 |
 | B1 | claimed principal never cut | killed | T5, T18 |
-| B2 | authentic principal cut | killed | T4, T19 |
+| B2 | authentic principal cut | killed | T19 (T4's five-byte principal cannot tell whole from head) |
 | B3 | error text rendered whole | killed | T5, T20 |
 | B4 | policy text never cut | killed | T25 |
 | B14 | `whole` reports `original_bytes` as 0 | killed | `BoundedText` doc tests |
@@ -2648,8 +2852,17 @@ at build, 5 survive, all five pinned** (E11, S2, S3, S6, S7).
 | B12 | an empty refusal name reported as `Some("")` | killed | T11 |
 | S1 | `GrantRevoked` offered before the tombstone is inserted | killed | T23 |
 | S2 | every event built eagerly, sink or not | **pinned** | — (C1.4 text) |
-| S3 | `verify` bypasses the clock seam | **pinned** | — (C2.8 text; `dead_code` under `-D warnings`) |
-| S4 | sink method named `record`, in the library and the test sinks alike | **build** | T24 (E0034: `audit.record(…)` is ambiguous) |
+| S3 | `verify` bypasses the clock seam entirely | **pinned** | — (C2.8 text; `dead_code` under `-D warnings` fails this one) |
+| S3b | `verify` applies `?` itself, then passes `Ok` to the seam | **pinned** | — (C2.8 text; no test or lint sees it) |
+| S4 | sink method named `record`, in the library and the test sinks alike | **build** | U2 and T24 (E0034: `record(…)` on an `InMemoryAudit` is ambiguous) |
 | S5 | unwind bounds dropped from the trait | **build** | T24 (E0277) |
 | S6 | `denial_of` collapses to a catch-all | **pinned** | — (C2.10 text) |
 | S7 | `InMemoryAudit::record_token` unwraps its lock | **pinned** | — (C1.4 text) |
+| S8 | a poisoned `token_events()` returns empty | killed | U2 |
+| S9 | denial payload built before the sink check | **pinned** | — (C2.9 text) |
+| B16 | a cut piece leaves its leftover budget to later pieces | killed | `head_of_rendered` doc example |
+| B17 | `None` keyed on an empty capability name | killed | T26 |
+| P12 | reported `Expired` only for a past-expiry grant with a mismatched issuer | killed | T5 |
+
+Author-side result on revision 3: **62 mutants — 53 killed by tests, 2 killed
+at build, 7 survive, all seven pinned** (E11, S2, S3, S3b, S6, S7, S9).
