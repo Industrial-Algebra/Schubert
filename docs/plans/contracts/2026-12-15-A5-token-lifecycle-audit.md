@@ -4,6 +4,10 @@
 **Branch:** `feature/A5-token-lifecycle-audit` (off `develop` @ `7f9a0fc`)
 **Sprint item:** Workstream A, item A5 (`docs/plans/2026-09-14-v0.6.0-sprint-plan.md`)
 **Record:** ADR-0004 (`docs/adr/0004-token-lifecycle-audit.md`, written by this unit)
+**Revision:** 2. Rewritten after contract review round 1 (gpt-6.3-astra, thinking
+high), which returned `NEEDS-REVISION — 3 P1 / 7 P2 / 2 P3`. Every finding was
+reproduced on the revision-1 tree before it was adopted; none was rejected.
+What changed and why is in [Revision 2 notes](#revision-2-notes).
 
 ## Unit / Depends on / Followed by
 
@@ -18,51 +22,87 @@ is issued, refused by policy, denied as expired, or tombstoned, and nothing is
 recorded. This unit makes the components that decide those transitions offer
 each one to an injected sink, with the same two rules the decision audit
 already keeps: the outcome is decided first, and a failing sink changes
-nothing. With no sink installed, nothing is built, offered, or changed.
+nothing. With no sink installed nothing is offered and no outcome changes.
+
+An event repeats text that comes from the caller — a grant's claimed
+principal, a policy request — and a caller can hand the crate a grant of any
+size. So every text an event carries is bounded before the event exists: whole
+when the crate had already bounded it, otherwise cut to a fixed head.
 
 ## Claims this contract rests on (each read at its definition site)
 
-1. `AuditSink` is `#[cfg(feature = "std")]`, synchronous, and returns
-   `crate::error::Result<()>` (`src/audit.rs:69–80`).
+1. `AuditSink` is `#[cfg(feature = "std")]`, `Send + Sync`, synchronous, and
+   returns `crate::error::Result<()>` (`src/audit.rs:68–75`).
 2. The controller offers the decision **after** computing it and discards the
    sink's result (`let _ = sink.record(...)`), under `cfg(feature = "std")`
-   (`src/controller.rs:321–331`).
+   (`src/controller.rs:321–333`).
 3. `CapabilityIssuer::issue_grant_with_options` is the only place a grant is
    signed (`src/crypto.rs:262–309`); `issue_grant` and
    `issue_grant_with_expiry` delegate to it.
 4. `issue_grant_under_policy` is the only production caller of
    `GrantPolicy::may_issue` (`src/crypto.rs:995`); every other caller is a
    unit test (`src/crypto.rs:2135, 2157, 2173, 2186`).
-5. `GrantVerifier::verify` delegates to `verify_at` (`src/crypto.rs:747–753`),
-   so one hook on `verify_at` covers both.
+5. **Corrected in revision 2.** `GrantVerifier::verify` reads the system
+   clock, applies `?` to a clock failure, and only then calls `verify_at`
+   (`src/crypto.rs:747–753`). A clock failure therefore returns `Err`
+   without reaching `verify_at`: a hook on `verify_at` alone does not report
+   it.
 6. `verify_at` checks wire limits, then partitions, then the signature, then
-   expiry (`src/crypto.rs:766–783`) — an `Expired` error implies the
-   signature verified.
+   expiry (`src/crypto.rs:766–820`). `GrantExpired` is returned only after the
+   signature verified; every other `Err` is returned before that.
 7. `CrdtState` derives `Debug, Clone` (`src/crdt.rs:128`); `is_grant_revoked`
    is defined at `src/crdt.rs:265` and has no callers outside tests.
 8. `CapabilityIssuer` and `GrantVerifier` derive `Debug` (`src/crypto.rs:120`,
    `:710`); `CapabilityVerifier` shares the literal `Ok(Self { verifying_key })`
    with `GrantVerifier::new` (`src/crypto.rs:337` and `:731`).
-9. `now_millis()` is `pub(crate)` (`src/principal.rs:165`).
+9. `now_millis()` is `pub(crate)` (`src/principal.rs:165`) and returns **0**
+   when it has no reading: on wasm32, without `std`, or when the system clock
+   is before the Unix epoch (`src/principal.rs:172`, `:176`).
 10. CI's wasm job runs `cargo check --target wasm32-unknown-unknown
     --no-default-features` and `--features wasm` (`.github/workflows/ci.yml:158,
     :161`) — the `std`-feature-off configuration is a gate. `crdt.rs` is
     compiled there; `crypto.rs` is not.
-11. `SchubertError` is not `#[non_exhaustive]`; this unit adds no variant.
+11. `SchubertError` is not `#[non_exhaustive]` and has 25 variants
+    (`src/error.rs:17–…`), none feature-gated; this unit adds none.
 12. `GrantPolicy::may_issue` fails only with `GrantDeniedByPolicy { principal,
     capability }`, `capability` being the first refused id, or the first
     requested id, or `""` for an empty request by an absent principal
     (`src/crypto.rs:936–967`).
+13. `InMemoryAudit::records` takes its lock with `.lock().unwrap()`
+    (`src/audit.rs:99`). This unit adds no such call.
+14. `GrantToken`'s fields are public (`src/crypto.rs:502`), so a caller can
+    present a grant naming a principal, a capability id, a capability count,
+    or a partition of any size. The wire limits are enforced by the verifier,
+    not by the type — and `InvalidGrantPartition`'s `Display` prints the whole
+    partition (`src/error.rs:54–57`).
+15. Four doctests are `ignored` at `7f9a0fc` under `--all-features`:
+    `src/axum.rs - axum::AuthPrincipal (line 49)`,
+    `src/composition.rs - composition (line 22)`,
+    `src/controller.rs - controller::AccessController::check_batch (line 720)`,
+    and `src/lib.rs - axum (line 137)`. Under default features only the
+    `composition` one runs that way.
+16. `cargo doc --no-deps` under default features exits 0 at `7f9a0fc` with
+    exactly 20 unresolved links: 19 in `src/lib.rs` and one to
+    `crate::crypto::GrantToken` in `src/crdt.rs`. With `--no-default-features`
+    it exits 0 with those 20 plus two to `AuditSink` in `src/audit.rs`.
+17. `cargo test --doc --no-default-features` is red at `7f9a0fc` for a
+    pre-existing reason: 16 passed, 1 failed (`src/audit.rs - audit`, the
+    module example, which uses the `std`-gated sink), 1 ignored. Debt, not
+    this unit's — but it must not get worse.
 
 ## Files
 
 Create:
 
 - `src/audit.rs` — extend (additions only, plus two fields on `InMemoryAudit`
-  and one paragraph of module docs).
-- `src/crypto.rs` — extend (one field each on `CapabilityIssuer` and
-  `GrantVerifier`; one builder each; hooks in `issue_grant_with_options`,
-  `GrantVerifier::verify_at`, `issue_grant_under_policy`).
+  and one paragraph of module docs). New public items: `BoundedText`,
+  `TokenDenial`, `TokenEvent`, `TokenAuditSink`.
+- `src/crypto.rs` — extend. One field each on `CapabilityIssuer` and
+  `GrantVerifier`; one builder each; `verify` routes through a private
+  clock seam; `verify_at` wraps the old body (renamed `check_grant`) to audit
+  denials; `issue_grant_under_policy` reports refusals; `may_issue`'s body is
+  replaced by a behavior-identical delegation to a new private `refusal`; one
+  unit test is appended to `mod tests`.
 - `src/crdt.rs` — extend (one field on `CrdtState`, one builder, hooks in
   `revoke_grant` and `is_grant_revoked`).
 - `tests/token_lifecycle_audit.rs` — new.
@@ -72,7 +112,8 @@ Create:
 - `CHANGELOG.md` — one bullet.
 
 Out of bounds: `src/controller.rs`, `src/error.rs`, `src/axum.rs`, `src/wasm.rs`,
-`schubert-tsukoshi/`, `Cargo.toml`, `Cargo.lock`, every other file.
+`src/lib.rs`, `schubert-tsukoshi/`, `Cargo.toml`, `Cargo.lock`, every other
+file.
 
 ## Contracts
 
@@ -88,12 +129,16 @@ wins.
 
 ```rust
 //! The token layer reports its own lifecycle the same way. A component built
-//! with a [`TokenAuditSink`] — an issuer, a grant verifier, or the grant CRDT —
-//! offers every transition it decides to the sink as a [`TokenEvent`]: issued,
-//! denied (expired or invalid), refused by policy, revoked, and every
-//! tombstone check. There too the outcome is decided first, and a failing sink
-//! changes nothing.
+//! with a token-audit sink (`TokenAuditSink`) — an issuer, a grant verifier,
+//! or the grant CRDT — offers every transition it decides to the sink as a
+//! `TokenEvent`: issued, denied (expired or invalid), refused by policy,
+//! revoked, and every tombstone check. There too the outcome is decided first,
+//! and a failing sink changes nothing.
 ```
+
+`TokenAuditSink` is plain code here on purpose. The module docs are not
+gated, the trait needs `std`, and an ungated intra-doc link to it would be one
+of the unresolved links this unit must not add (C1.4 keeps to the same rule).
 
 **C1.2** Imports: insert directly after `use crate::principal::PrincipalId;`:
 
@@ -124,9 +169,153 @@ pub struct InMemoryAudit {
 **C1.4** Append at the end of the file, verbatim:
 
 ````rust
+/// Text carried by a [`TokenEvent`]: whole, or cut to a fixed bound.
+///
+/// Every text an event carries is one of two kinds:
+///
+/// - **Whole**, because the crate had already bounded it before the event
+///   was built — the principal of a grant it signed, or of a grant whose
+///   signature it verified.
+/// - **Cut** to [`MAX_BYTES`](Self::MAX_BYTES), because nothing had bounded
+///   it: the principal a *failed* grant claims, the error text of its
+///   refusal, or what a policy request named. A caller can hand the crate a
+///   grant or a request carrying text of any size, so the event keeps a head
+///   of it and nothing more.
+///
+/// [`original_bytes`](Self::original_bytes) is the length of the text before
+/// it was cut, so a reader can tell a five-byte name from the head of a
+/// five-megabyte one; [`is_truncated`](Self::is_truncated) says which.
+///
+/// # Examples
+///
+/// ```
+/// # use schubert::audit::BoundedText;
+/// let whole = BoundedText::whole("alice");
+/// assert_eq!((whole.text.as_str(), whole.original_bytes), ("alice", 5));
+/// assert!(!whole.is_truncated());
+///
+/// assert_eq!(BoundedText::MAX_BYTES, 256);
+/// let cut = BoundedText::head_of(&"p".repeat(296));
+/// assert_eq!(cut.text.len(), 256);
+/// assert_eq!(cut.original_bytes, 296);
+/// assert!(cut.is_truncated());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BoundedText {
+    /// The text kept: all of it, or its first `MAX_BYTES` bytes.
+    pub text: String,
+    /// The byte length of the text before any cut.
+    pub original_bytes: usize,
+}
+
+impl BoundedText {
+    /// The most an event keeps of a text that nothing else has bounded.
+    pub const MAX_BYTES: usize = 256;
+
+    /// Keep `text` whole — for a text the crate has already bounded.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use schubert::audit::BoundedText;
+    /// let long = BoundedText::whole("p".repeat(300));
+    /// assert_eq!(long.text.len(), 300);
+    /// assert!(!long.is_truncated());
+    /// ```
+    pub fn whole(text: impl Into<String>) -> Self {
+        let text = text.into();
+        let original_bytes = text.len();
+        Self { text, original_bytes }
+    }
+
+    /// Keep at most [`MAX_BYTES`](Self::MAX_BYTES) bytes of `text`, cut on a
+    /// character boundary: a character that does not fit is left out whole.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use schubert::audit::BoundedText;
+    /// // 255 one-byte characters, then a two-byte one that no longer fits.
+    /// let text = format!("{}é{}", "a".repeat(255), "z".repeat(50));
+    /// let cut = BoundedText::head_of(&text);
+    /// assert_eq!(cut.text, "a".repeat(255));
+    /// assert_eq!(cut.original_bytes, 307);
+    /// ```
+    pub fn head_of(text: &str) -> Self {
+        Self::cut(text, Self::MAX_BYTES)
+    }
+
+    /// [`head_of`](Self::head_of) of `value` as it renders, without rendering
+    /// all of it first: only the head is ever built.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use schubert::audit::BoundedText;
+    /// let rendered = BoundedText::head_of_rendered(&format_args!("{}-{}", "read", 7));
+    /// assert_eq!(rendered, BoundedText::whole("read-7"));
+    /// ```
+    pub fn head_of_rendered(value: &impl core::fmt::Display) -> Self {
+        /// A writer that keeps the head of what it is given and counts the rest.
+        struct Head {
+            text: String,
+            budget: usize,
+            original_bytes: usize,
+        }
+        impl core::fmt::Write for Head {
+            fn write_str(&mut self, piece: &str) -> core::fmt::Result {
+                let kept = BoundedText::cut(piece, piece.len().min(self.budget));
+                self.text.push_str(&kept.text);
+                self.budget -= kept.text.len();
+                self.original_bytes += kept.original_bytes;
+                Ok(())
+            }
+        }
+        let mut head = Head {
+            text: String::new(),
+            budget: Self::MAX_BYTES,
+            original_bytes: 0,
+        };
+        // Writing to a string cannot fail. An error here is the value's own
+        // `Display` giving up, and the head written so far is kept.
+        let _ = core::fmt::write(&mut head, format_args!("{value}"));
+        Self {
+            text: head.text,
+            original_bytes: head.original_bytes,
+        }
+    }
+
+    /// Whether the original text was longer than what is kept.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use schubert::audit::BoundedText;
+    /// assert!(!BoundedText::whole("alice").is_truncated());
+    /// assert!(BoundedText::head_of(&"p".repeat(300)).is_truncated());
+    /// ```
+    pub fn is_truncated(&self) -> bool {
+        self.original_bytes > self.text.len()
+    }
+
+    /// The first `budget` bytes of `text`, ending on a character boundary;
+    /// `original_bytes` is the length of what was offered, not of what is kept.
+    fn cut(text: &str, budget: usize) -> Self {
+        let mut end = text.len().min(budget);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        Self {
+            text: text[..end].to_owned(),
+            original_bytes: text.len(),
+        }
+    }
+}
+
 /// Why a grant failed verification.
 ///
-/// Expired is the expected, non-adversarial denial (ADR-0001); everything
+/// `Expired` is the expected, non-adversarial denial (ADR-0001); everything
 /// else — exceeded wire limits, a malformed partition, a wrong issuer key, a
 /// bad signature — is `Invalid`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,15 +328,23 @@ pub enum TokenDenial {
         /// The instant the verifier was asked about (Unix seconds).
         now: u64,
     },
-    /// Any other verification failure, as the returned error renders it.
-    Invalid(String),
+    /// Any other verification failure. `reason` is the returned error as it
+    /// renders, cut to [`BoundedText::MAX_BYTES`]: the error for a malformed
+    /// grant quotes the grant, and the grant is the bearer's to size.
+    Invalid {
+        /// The head of the returned error's text.
+        reason: BoundedText,
+    },
 }
 
-/// One transition in a grant's lifecycle, offered to a [`TokenAuditSink`].
+/// One transition in a grant's lifecycle, offered to a token-audit sink
+/// (`TokenAuditSink`).
 ///
 /// Every event is offered **after** the outcome it describes is decided, so a
-/// sink can neither cause nor prevent it. `timestamp` is the wall clock at
-/// that moment, in Unix milliseconds as on [`DecisionRecord::timestamp`].
+/// sink can neither cause nor prevent it. `timestamp` is the crate's reading
+/// of the wall clock at that moment, in Unix milliseconds as on
+/// [`DecisionRecord::timestamp`]. It is `0` when the crate has no reading —
+/// on wasm32, or when the system clock is before the Unix epoch.
 ///
 /// What an event establishes about a grant depends on how far the grant got:
 ///
@@ -156,12 +353,15 @@ pub enum TokenDenial {
 ///   did.
 /// - [`TokenEvent::GrantDenied`] with [`TokenDenial::Expired`] is offered only
 ///   after the signature verified (ADR-0001 rule 2), so its `principal` is
-///   authentic.
-/// - [`TokenEvent::GrantDenied`] with [`TokenDenial::Invalid`] copies
-///   `principal` and `nonce` from a token that **failed** verification. They
-///   are the bearer's claim, not established fact: a sink must treat them as
-///   untrusted input — bound them, escape them, and never read them as
-///   instructions.
+///   authentic, and is carried whole.
+/// - [`TokenEvent::GrantDenied`] with [`TokenDenial::Invalid`] carries the
+///   `principal` a token that **failed** verification claimed, and the
+///   `nonce` it carried. They are the bearer's claim, not established fact.
+///   The principal is cut to [`BoundedText::MAX_BYTES`], but it is still
+///   untrusted input: a sink must escape it and never read it as an
+///   instruction.
+/// - [`TokenEvent::PolicyDenied`] carries what the request named, equally
+///   unvalidated at that point and equally cut.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TokenEvent {
@@ -178,8 +378,10 @@ pub enum TokenEvent {
     },
     /// Verification denied a grant. A grant that passes is not reported.
     GrantDenied {
-        /// The principal the grant claims (see the type documentation).
-        principal: PrincipalId,
+        /// The principal the grant names: whole when `reason` is `Expired`,
+        /// cut to [`BoundedText::MAX_BYTES`] otherwise (see the type
+        /// documentation).
+        principal: BoundedText,
         /// The nonce the grant carries.
         nonce: [u8; 16],
         /// Why it was denied.
@@ -190,13 +392,15 @@ pub enum TokenEvent {
     /// Policy refused a request, so nothing was signed
     /// (`crypto::issue_grant_under_policy`).
     PolicyDenied {
-        /// The principal the request was made for.
-        principal: PrincipalId,
-        /// The first capability the policy refused, as the returned
+        /// The principal the request was made for — as requested, not yet
+        /// validated, cut to [`BoundedText::MAX_BYTES`].
+        principal: BoundedText,
+        /// The capability the returned
         /// [`GrantDeniedByPolicy`](crate::SchubertError::GrantDeniedByPolicy)
-        /// names it. `None` only when the principal is absent from the policy
-        /// and the request named no capabilities.
-        capability: Option<CapabilityId>,
+        /// names, as requested and cut to [`BoundedText::MAX_BYTES`]. `None`
+        /// only when the principal is absent from the policy and the request
+        /// named no capabilities.
+        capability: Option<BoundedText>,
         /// Wall clock when it was refused (Unix milliseconds).
         timestamp: u64,
     },
@@ -230,18 +434,9 @@ impl TokenEvent {
     /// # Examples
     ///
     /// ```
-    /// use schubert::audit::{InMemoryAudit, TokenEvent};
-    /// use schubert::crdt::CrdtState;
-    /// use std::sync::Arc;
-    ///
-    /// let audit = Arc::new(InMemoryAudit::new());
-    /// let state = CrdtState::new(2, 4)?.with_token_audit_sink(audit.clone());
-    /// state.is_grant_revoked(&[4u8; 16]);
-    ///
-    /// let events = audit.token_events();
-    /// assert_eq!(events.len(), 1);
-    /// assert!(events[0].timestamp() > 0);
-    /// # Ok::<(), schubert::SchubertError>(())
+    /// # use schubert::audit::TokenEvent;
+    /// let event = TokenEvent::GrantRevoked { nonce: [7u8; 16], timestamp: 1_700_000_000_000 };
+    /// assert_eq!(event.timestamp(), 1_700_000_000_000);
     /// ```
     pub fn timestamp(&self) -> u64 {
         match self {
@@ -260,10 +455,20 @@ impl TokenEvent {
 /// the trait is synchronous, and a failing sink never changes an outcome. The
 /// caller decides first, offers the event, and discards any error.
 ///
+/// Fail-open is about the *result*, and only that. The call is synchronous, so
+/// a slow sink delays the caller. A panic inside a sink is not caught: it
+/// unwinds the caller, after whatever the operation had already done — a
+/// tombstone, for instance, is already in place.
+///
 /// Install one with `with_token_audit_sink` on the audited component — an
 /// issuer, a grant verifier, or a grant CRDT. Components can share one sink
 /// (pass the same `Arc`), which is how a single trail records a grant's whole
 /// lifecycle.
+///
+/// A sink is `Send`, `Sync`, `UnwindSafe` and `RefUnwindSafe`. The last two
+/// keep the components that hold a sink `UnwindSafe` and `RefUnwindSafe`, as
+/// they were before a sink could be installed; a sink without them does not
+/// meet the trait.
 ///
 /// Requires the `std` feature.
 ///
@@ -296,12 +501,26 @@ impl TokenEvent {
 /// # Ok::<(), schubert::SchubertError>(())
 /// ```
 #[cfg(feature = "std")]
-pub trait TokenAuditSink: Send + Sync {
+pub trait TokenAuditSink: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe {
     /// Record a token-lifecycle event.
     ///
-    /// Errors are discarded and never reach the caller — the outcome the
-    /// event describes has already been decided.
-    fn record(&self, event: &TokenEvent) -> Result<()>;
+    /// # Errors
+    ///
+    /// Whatever the sink cannot swallow itself. The caller discards it: the
+    /// outcome the event describes has already been decided.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use schubert::audit::{InMemoryAudit, TokenAuditSink, TokenEvent};
+    ///
+    /// let audit = InMemoryAudit::new();
+    /// let event = TokenEvent::GrantRevoked { nonce: [7u8; 16], timestamp: 0 };
+    /// audit.record_token(&event)?;
+    /// assert_eq!(audit.token_events(), [event]);
+    /// # Ok::<(), schubert::SchubertError>(())
+    /// ```
+    fn record_token(&self, event: &TokenEvent) -> Result<()>;
 }
 
 /// The sink an audited component holds: some [`TokenAuditSink`], or none.
@@ -331,20 +550,37 @@ impl TokenAuditHook {
 
 /// Offer one event to the installed sink, fail-open.
 ///
-/// The event is built — timestamp included — only when a sink is installed.
-/// A sink's error is discarded: the caller has already decided its outcome.
+/// The event — timestamp included — is built only when a sink is installed:
+/// the closure is not called otherwise. A sink's error is discarded; the
+/// caller has already decided its outcome.
 #[cfg(feature = "std")]
 pub(crate) fn emit_token_event(hook: &TokenAuditHook, event: impl FnOnce(u64) -> TokenEvent) {
     if let Some(sink) = &hook.0 {
-        let _ = sink.record(&event(now_millis()));
+        let _ = sink.record_token(&event(now_millis()));
     }
 }
 
 #[cfg(feature = "std")]
 impl InMemoryAudit {
     /// Return every token-lifecycle event recorded, in order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use schubert::audit::{InMemoryAudit, TokenAuditSink, TokenEvent};
+    ///
+    /// let audit = InMemoryAudit::new();
+    /// assert!(audit.token_events().is_empty());
+    /// audit.record_token(&TokenEvent::GrantRevoked { nonce: [0u8; 16], timestamp: 0 })?;
+    /// assert_eq!(audit.token_events().len(), 1);
+    /// # Ok::<(), schubert::SchubertError>(())
+    /// ```
     pub fn token_events(&self) -> Vec<TokenEvent> {
-        self.token_events.lock().unwrap().clone()
+        // A poisoned lock still holds what was recorded before the panic.
+        self.token_events
+            .lock()
+            .map(|events| events.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -358,12 +594,30 @@ impl InMemoryAudit {
 
 #[cfg(feature = "std")]
 impl TokenAuditSink for InMemoryAudit {
-    fn record(&self, event: &TokenEvent) -> Result<()> {
-        self.token_events.lock().unwrap().push(event.clone());
+    fn record_token(&self, event: &TokenEvent) -> Result<()> {
+        // A poisoned lock means a thread panicked while recording. Audit is
+        // fail-open: this event is dropped, rather than the caller panicked at.
+        if let Ok(mut events) = self.token_events.lock() {
+            events.push(event.clone());
+        }
         Ok(())
     }
 }
 ````
+
+Notes on C1:
+
+- `TokenDenial`, `TokenEvent` and `BoundedText` are not gated — they are
+  types, and they exist in every configuration. Only the sink, the hook, the
+  emitter and the two `std` `InMemoryAudit` impls are `#[cfg(feature = "std")]`.
+- No ungated doc comment links to `TokenAuditSink`, `TokenAuditHook`,
+  `AuditSink` or `emit_token_event`. Gated ones may.
+- `emit_token_event` calls its closure only inside `if let Some(sink)`. That
+  the event is *not built* without a sink is a property of this verbatim text;
+  it is not observable through the public interface and no test claims it.
+- The two new `InMemoryAudit` methods take the lock without `unwrap`: a
+  poisoned lock drops the event being recorded, or yields what was recorded
+  before. The existing `records` handling (premise 13) is untouched.
 
 ### C2 — `src/crypto.rs`
 
@@ -372,7 +626,7 @@ impl TokenAuditSink for InMemoryAudit {
 
 ```rust
 #[cfg(feature = "std")]
-use crate::audit::{emit_token_event, TokenAuditHook, TokenAuditSink, TokenDenial, TokenEvent};
+use crate::audit::{emit_token_event, BoundedText, TokenAuditHook, TokenAuditSink, TokenDenial, TokenEvent};
 #[cfg(feature = "std")]
 use std::sync::Arc;
 ```
@@ -501,7 +755,58 @@ with:
         })
 ```
 
-**C2.8** `GrantVerifier::verify_at` — rename the existing function to
+**C2.8** `GrantVerifier::verify` — replace its body (the six lines from
+`let now = SystemTime::now()` through `self.verify_at(grant, now)`) with:
+
+```rust
+        self.verify_with_clock(grant, SystemTime::now().duration_since(UNIX_EPOCH))
+```
+
+Insert this function directly after `verify`, before the doc comment of the
+old `verify_at`:
+
+```rust
+    /// [`verify`](Self::verify) with the clock reading supplied, so that a
+    /// clock failure can be exercised; `Err` stands for a clock that could
+    /// not be read.
+    fn verify_with_clock(
+        &self,
+        grant: &GrantToken,
+        clock: std::result::Result<std::time::Duration, std::time::SystemTimeError>,
+    ) -> Result<VerifiedGrant> {
+        let since_epoch = match clock {
+            Ok(since_epoch) => since_epoch,
+            Err(e) => {
+                let error = SchubertError::CryptoVerificationFailed(format!("clock error: {e}"));
+                #[cfg(feature = "std")]
+                self.offer_denial(grant, &error);
+                return Err(error);
+            }
+        };
+        self.verify_at(grant, since_epoch.as_secs())
+    }
+```
+
+And insert this paragraph at the end of `verify`'s doc comment, immediately
+before `pub fn verify(`:
+
+```rust
+    ///
+    /// Every `Err` this returns is offered to the installed token-audit sink
+    /// as a [`GrantDenied`](crate::audit::TokenEvent::GrantDenied) event —
+    /// expired, invalid, or a clock that could not be read. A grant that
+    /// passes is not reported.
+```
+
+Why a seam: `verify` applied `?` to the clock before reaching `verify_at`
+(premise 5), so a clock failure returned `Err` with no event. The failure
+cannot be forced through the public interface, so `verify` hands its reading
+— `Ok` or `Err` — to a private function, and C2.14 exercises the `Err` arm
+directly. The one line of wiring in `verify` is not test-observable; it is
+pinned by the verbatim text above and by `dead_code` under `-D warnings`,
+which fails the moment `verify` stops calling the seam.
+
+**C2.9** `GrantVerifier::verify_at` — rename the existing function to
 `check_grant`, make it private, and give it this doc comment; its body is
 unchanged:
 
@@ -512,7 +817,8 @@ unchanged:
     fn check_grant(&self, grant: &GrantToken, now_unix: u64) -> Result<VerifiedGrant> {
 ```
 
-and insert this new `verify_at` immediately before it:
+Insert these two items immediately before it, inside the same
+`impl GrantVerifier` block:
 
 ```rust
     /// Verify a grant at an explicit Unix time and return an owned [`VerifiedGrant`].
@@ -523,9 +829,9 @@ and insert this new `verify_at` immediately before it:
     /// token's (rule 3): near trust boundaries, callers may widen `now_unix`
     /// or pre/post-pad before calling.
     ///
-    /// Every denial is offered to the installed token-audit sink as a
-    /// [`GrantDenied`](crate::audit::TokenEvent::GrantDenied) event; a grant
-    /// that passes is not reported.
+    /// Every `Err` this returns is offered to the installed token-audit sink
+    /// as a [`GrantDenied`](crate::audit::TokenEvent::GrantDenied) event,
+    /// expired or invalid. A grant that passes is not reported.
     ///
     /// # Errors
     ///
@@ -534,48 +840,102 @@ and insert this new `verify_at` immediately before it:
         let verified = self.check_grant(grant, now_unix);
         #[cfg(feature = "std")]
         if let Err(error) = &verified {
-            emit_token_event(
-                &self.token_audit,
-                |timestamp| TokenEvent::GrantDenied {
-                    principal: grant.principal.clone(),
-                    nonce: grant.nonce,
-                    reason: match error {
-                        SchubertError::GrantExpired { expires_at, now } => {
-                            TokenDenial::Expired { expires_at: *expires_at, now: *now }
-                        }
-                        other => TokenDenial::Invalid(other.to_string()),
-                    },
-                    timestamp,
-                },
-            );
+            self.offer_denial(grant, error);
         }
         verified
     }
+
+    /// Offer the refusal of `grant` to the installed token-audit sink.
+    #[cfg(feature = "std")]
+    fn offer_denial(&self, grant: &GrantToken, error: &SchubertError) {
+        let reason = denial_of(error);
+        // An expiry refusal is raised only after the signature verified
+        // (ADR-0001 rule 2): that principal is authentic and already within
+        // the wire limits. Every other refusal is raised before that, so its
+        // principal is only a claim — and of any size.
+        let principal = match &reason {
+            TokenDenial::Expired { .. } => BoundedText::whole(grant.principal.as_str()),
+            TokenDenial::Invalid { .. } => BoundedText::head_of(grant.principal.as_str()),
+        };
+        emit_token_event(
+            &self.token_audit,
+            |timestamp| TokenEvent::GrantDenied {
+                principal,
+                nonce: grant.nonce,
+                reason,
+                timestamp,
+            },
+        );
+    }
 ```
 
-(The old `verify_at` doc comment is replaced by the two above: do not leave
+(The old `verify_at` doc comment is replaced by `check_grant`'s: do not leave
 two doc comments on one item.)
 
-**C2.9** The comment `// Policy → issuance linkage — #20.3` is preceded by a
+**C2.10** The comment `// Policy → issuance linkage — #20.3` is preceded by a
 `// ---------------------------------------------------------------------------`
 rule line. Insert this block, followed by one blank line, immediately above
 that rule line:
 
 ````rust
+/// Why a refused grant was refused, as a [`TokenEvent::GrantDenied`] reports it.
+///
+/// An expiry refusal means the signature verified, so the grant's own expiry
+/// is worth reporting. Every other refusal rejected the grant
+/// unauthenticated, so it is `Invalid`: nothing the grant claims about itself
+/// is repeated as fact — only the error's text, bounded. The second arm names
+/// every other variant of `SchubertError`, so a new one fails to compile here
+/// until it is placed.
+#[cfg(feature = "std")]
+fn denial_of(error: &SchubertError) -> TokenDenial {
+    match error {
+        SchubertError::GrantExpired { expires_at, now } => TokenDenial::Expired {
+            expires_at: *expires_at,
+            now: *now,
+        },
+        SchubertError::CapabilityExists(..)
+        | SchubertError::CapabilityNotFound(..)
+        | SchubertError::PrincipalExists(..)
+        | SchubertError::PrincipalNotFound(..)
+        | SchubertError::CapabilityAlreadyGranted { .. }
+        | SchubertError::CapabilityNotHeld { .. }
+        | SchubertError::InvalidGrantPartition { .. }
+        | SchubertError::InvalidPartition { .. }
+        | SchubertError::InvalidGrassmannian { .. }
+        | SchubertError::Enumerative(..)
+        | SchubertError::CompositionFailed(..)
+        | SchubertError::NoGrassmannianConfigured
+        | SchubertError::Io(..)
+        | SchubertError::Serialization(..)
+        | SchubertError::PolicyParseError(..)
+        | SchubertError::PolicyExportError(..)
+        | SchubertError::Generic(..)
+        | SchubertError::CryptoVerificationFailed(..)
+        | SchubertError::InvalidPrincipalId(..)
+        | SchubertError::InvalidCapabilityId(..)
+        | SchubertError::InvalidVerifyingKey(..)
+        | SchubertError::GrantDeniedByPolicy { .. }
+        | SchubertError::RateLimitExceeded { .. }
+        | SchubertError::InvalidStabilityLaw { .. } => TokenDenial::Invalid {
+            reason: BoundedText::head_of_rendered(error),
+        },
+    }
+}
+
 #[cfg(feature = "std")]
 impl GrantVerifier {
     /// Install the sink that receives this verifier's token-lifecycle events.
     ///
     /// Every grant that fails [`verify`](Self::verify) or
     /// [`verify_at`](Self::verify_at) is reported as a
-    /// [`GrantDenied`](crate::audit::TokenEvent::GrantDenied) event, expired
-    /// or invalid. A grant that passes is not reported, and a failing
-    /// sink never changes a verdict.
+    /// [`GrantDenied`](crate::audit::TokenEvent::GrantDenied) event — expired,
+    /// invalid, or a clock `verify` could not read. A grant that passes is not
+    /// reported, and a failing sink never changes a verdict.
     ///
     /// # Examples
     ///
     /// ```
-    /// use schubert::audit::{InMemoryAudit, TokenDenial, TokenEvent};
+    /// use schubert::audit::{BoundedText, InMemoryAudit, TokenDenial, TokenEvent};
     /// use schubert::crypto::{CapabilityIssuer, GrantOptions, GrantVerifier};
     /// use schubert::{CapabilityId, PrincipalId};
     /// use std::sync::Arc;
@@ -591,14 +951,16 @@ impl GrantVerifier {
     /// verifier.verify_at(&grant, 99)?;
     /// assert!(audit.token_events().is_empty());
     ///
-    /// // At it: the caller still gets the error, and the sink gets one event.
+    /// // After it — the grant expired at 100 and is asked about at 250 — the
+    /// // caller still gets the error, and the sink gets one event.
     /// let error = verifier.verify_at(&grant, 250).unwrap_err();
     /// assert!(matches!(error, schubert::SchubertError::GrantExpired { expires_at: 100, now: 250 }));
     /// let events = audit.token_events();
     /// let [TokenEvent::GrantDenied { principal, nonce, reason, .. }] = &events[..] else {
     ///     panic!("expected one GrantDenied, got {events:?}");
     /// };
-    /// assert_eq!((principal.as_str(), *nonce), ("alice", [7u8; 16]));
+    /// assert_eq!(principal, &BoundedText::whole("alice"));
+    /// assert_eq!(*nonce, [7u8; 16]);
     /// assert_eq!(*reason, TokenDenial::Expired { expires_at: 100, now: 250 });
     /// # Ok::<(), schubert::SchubertError>(())
     /// ```
@@ -609,47 +971,146 @@ impl GrantVerifier {
 }
 ````
 
-**C2.10** In `mod policy_issuance`, insert directly after
+**C2.11** In `mod policy_issuance`, insert directly after
 `use crate::error::{Result, SchubertError};`:
 
 ```rust
     #[cfg(feature = "std")]
-    use crate::audit::{emit_token_event, TokenEvent};
+    use crate::audit::{emit_token_event, BoundedText, TokenEvent};
 ```
 
-**C2.11** In `mod policy_issuance`, `issue_grant_under_policy` — replace its
+**C2.12** In `mod policy_issuance`, `issue_grant_under_policy` — replace its
 body (the two statements `policy.may_issue(&principal, capabilities)?;` and
 `issuer.issue_grant_with_options(principal, capabilities, options)`) with:
 
 ```rust
-        match policy.may_issue(&principal, capabilities) {
-            Ok(()) => {}
-            Err(SchubertError::GrantDeniedByPolicy { principal: denied, capability }) => {
-                #[cfg(feature = "std")]
-                emit_token_event(
-                    &issuer.token_audit,
-                    |timestamp| TokenEvent::PolicyDenied {
-                        principal: principal.clone(),
-                        capability: capabilities
-                            .iter()
-                            .find(|(id, _)| id.as_str() == capability)
-                            .map(|(id, _)| id.clone()),
-                        timestamp,
-                    },
-                );
-                return Err(SchubertError::GrantDeniedByPolicy {
-                    principal: denied,
-                    capability,
-                });
-            }
-            Err(other) => return Err(other),
+        if let Some((principal, capability)) = policy.refusal(&principal, capabilities) {
+            #[cfg(feature = "std")]
+            emit_token_event(
+                &issuer.token_audit,
+                |timestamp| TokenEvent::PolicyDenied {
+                    // What the request named, before any wire validation: cut.
+                    principal: BoundedText::head_of(&principal),
+                    // Only an empty request by an absent principal names none.
+                    capability: (!capability.is_empty()).then(|| BoundedText::head_of(&capability)),
+                    timestamp,
+                },
+            );
+            return Err(SchubertError::GrantDeniedByPolicy {
+                principal,
+                capability,
+            });
         }
         issuer.issue_grant_with_options(principal, capabilities, options)
 ```
 
 and add to that function's doc comment, after the `# Errors` paragraph, the
-sentence: `A refusal is offered to the issuer's token-audit sink as a
-`TokenEvent::PolicyDenied`.`
+sentence: ``A refusal is offered to the issuer's token-audit sink as a [`PolicyDenied`](crate::audit::TokenEvent::PolicyDenied) event.``
+
+**C2.13** In `mod policy_issuance`, `GrantPolicy::may_issue` — keep its doc
+comment and signature; replace its body with a delegation, and add the private
+method it delegates to directly after it (inside the same `impl GrantPolicy`):
+
+```rust
+        match self.refusal(principal, capabilities) {
+            None => Ok(()),
+            Some((principal, capability)) => {
+                Err(SchubertError::GrantDeniedByPolicy { principal, capability })
+            }
+        }
+    }
+
+    /// What [`may_issue`](Self::may_issue) refuses, as the `principal` and
+    /// `capability` its error names; `None` when it would allow.
+    fn refusal(
+        &self,
+        principal: &PrincipalId,
+        capabilities: &[(CapabilityId, Vec<usize>)],
+    ) -> Option<(String, String)> {
+        let Some(entitled) = self.entitled.get(principal) else {
+            return Some((
+                principal.to_string(),
+                capabilities
+                    .first()
+                    .map(|(id, _)| id.to_string())
+                    .unwrap_or_default(),
+            ));
+        };
+        for (id, partition) in capabilities {
+            let ok = entitled
+                .iter()
+                .any(|e| &e.id == id && e.partition == *partition);
+            if !ok {
+                return Some((principal.to_string(), id.to_string()));
+            }
+        }
+        None
+```
+
+(The replacement text ends inside `refusal`; the function's own closing
+`    }` is the one that closed `may_issue`. `may_issue`'s public behavior is
+unchanged — its existing unit tests must pass unedited — and
+`issue_grant_under_policy` no longer inspects an error at all, so neither
+function has a catch-all arm.)
+
+**C2.14** In `src/crypto.rs`, append inside `mod tests` (before the `}` that
+closes the module, which is the last line of the file):
+
+```rust
+    #[test]
+    fn a_clock_failure_is_refused_and_reported_once() {
+        use crate::audit::{BoundedText, InMemoryAudit, TokenDenial, TokenEvent};
+        use std::sync::Arc;
+
+        let issuer = CapabilityIssuer::from_seed([9u8; 32]);
+        let audit = Arc::new(InMemoryAudit::new());
+        let verifier = GrantVerifier::new(issuer.public_key())
+            .expect("valid key")
+            .with_token_audit_sink(audit.clone());
+        let grant = issuer
+            .issue_grant(
+                PrincipalId::new("alice").expect("valid principal"),
+                &[(CapabilityId::new("read").expect("valid capability"), vec![1])],
+            )
+            .expect("issued");
+
+        // A reading taken from before the epoch: now is after it, so this is
+        // an `Err` on any machine.
+        let unreadable = UNIX_EPOCH
+            .duration_since(SystemTime::now())
+            .expect_err("now is after the epoch");
+
+        let error = verifier
+            .verify_with_clock(&grant, Err(unreadable))
+            .expect_err("a clock that cannot be read refuses the grant");
+        assert!(matches!(
+            error,
+            SchubertError::CryptoVerificationFailed(ref text) if text.starts_with("clock error:")
+        ));
+
+        let events = audit.token_events();
+        let [TokenEvent::GrantDenied { principal, nonce, reason, .. }] = &events[..] else {
+            panic!("expected one GrantDenied, got {events:?}");
+        };
+        assert_eq!(principal, &BoundedText::head_of("alice"));
+        assert_eq!(*nonce, grant.nonce);
+        assert!(matches!(
+            reason,
+            TokenDenial::Invalid { reason }
+                if reason.text.starts_with("crypto verification failed: clock error:")
+                    && !reason.is_truncated()
+        ));
+    }
+```
+
+Notes on C2:
+
+- `denial_of`, `offer_denial`, the two builders and the imports in C2.1 and
+  C2.11 are `#[cfg(feature = "std")]`. `verify_with_clock` is not: it compiles
+  without `std`, where its `offer_denial` call is compiled out and the clock
+  failure is still an `Err`.
+- `issue_grant(alice, &[read])`-style helpers are not used in C2.14; it is
+  self-contained.
 
 ### C3 — `src/crdt.rs`
 
@@ -791,7 +1252,7 @@ impl CrdtState {
 
 #![cfg(all(feature = "crypto", feature = "std"))]
 
-use schubert::audit::{InMemoryAudit, TokenAuditSink, TokenDenial, TokenEvent};
+use schubert::audit::{BoundedText, InMemoryAudit, TokenAuditSink, TokenDenial, TokenEvent};
 use schubert::crypto::{CapabilityIssuer, GrantOptions, GrantToken, GrantVerifier};
 use schubert::crdt::CrdtState;
 use schubert::{CapabilityId, PrincipalId, SchubertError};
@@ -840,13 +1301,25 @@ fn only_issued(events: &[TokenEvent]) -> &TokenEvent {
     &events[0]
 }
 
+/// What the library keeps of `text`: its head, cut on a character boundary.
+fn head(text: &str) -> BoundedText {
+    let mut end = text.len().min(BoundedText::MAX_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    BoundedText {
+        text: text[..end].to_owned(),
+        original_bytes: text.len(),
+    }
+}
+
 /// A sink that is down: it counts what it is offered and refuses everything.
 struct FailingSink {
     offered: AtomicUsize,
 }
 
 impl TokenAuditSink for FailingSink {
-    fn record(&self, _event: &TokenEvent) -> schubert::Result<()> {
+    fn record_token(&self, _event: &TokenEvent) -> schubert::Result<()> {
         self.offered.fetch_add(1, Ordering::SeqCst);
         Err(SchubertError::Generic("sink down".into()))
     }
@@ -922,11 +1395,13 @@ fn a_refused_issuance_reports_nothing() {
     let issuer = CapabilityIssuer::from_seed([9u8; 32]).with_token_audit_sink(audit.clone());
     let oversized = "x".repeat(65_536);
 
-    // Every way issuance can refuse: two malformed partitions, and each of
-    // the three wire limits. None may be reported as an issuance.
+    // Every way issuance can refuse — one input per leaf branch: three in the
+    // wire-limit check, three in the partition check. None may be reported as
+    // an issuance.
     let refusals = [
         issuer.issue_grant(alice(), &[read(), (id("bad"), vec![300])]),
         issuer.issue_grant(alice(), &[read(), (id("bad"), vec![1, 2])]),
+        issuer.issue_grant(alice(), &[read(), (id("bad"), vec![1; 256])]),
         issuer.issue_grant(
             PrincipalId::new(oversized.clone()).expect("valid id"),
             &[read()],
@@ -941,15 +1416,17 @@ fn a_refused_issuance_reports_nothing() {
     for (refused, what) in refusals.iter().zip([
         "a partition out of range",
         "a partition that is not weakly decreasing",
+        "a 256-element partition",
         "a 65,536-byte principal",
         "65,536 capabilities",
         "a 65,536-byte capability id",
     ]) {
         assert!(refused.is_err(), "{what} must be refused");
     }
-    assert!(matches!(refusals[0], Err(SchubertError::InvalidGrantPartition { .. })));
-    assert!(matches!(refusals[1], Err(SchubertError::InvalidGrantPartition { .. })));
-    for refused in &refusals[2..] {
+    for refused in &refusals[..3] {
+        assert!(matches!(refused, Err(SchubertError::InvalidGrantPartition { .. })));
+    }
+    for refused in &refusals[3..] {
         assert!(matches!(refused, Err(SchubertError::CryptoVerificationFailed(_))));
     }
     assert!(audit.token_events().is_empty());
@@ -976,7 +1453,7 @@ fn an_expired_grant_is_reported_once_with_both_instants() {
     let TokenEvent::GrantDenied { principal, nonce, reason, timestamp } = &events[0] else {
         panic!("expected GrantDenied, got {:?}", events[0]);
     };
-    assert_eq!(principal, &alice());
+    assert_eq!(principal, &BoundedText::whole("alice"));
     assert_eq!(*nonce, [7u8; 16]);
     assert_eq!(*reason, TokenDenial::Expired { expires_at: 100, now: 250 });
     assert!(before <= *timestamp && *timestamp <= after, "timestamp {timestamp}");
@@ -997,54 +1474,105 @@ fn expired_setup() -> (GrantToken, GrantVerifier, Arc<InMemoryAudit>) {
 }
 
 #[test]
-fn every_other_denial_is_reported_as_invalid_with_the_error_text() {
-    // The verifier under test is always the honest issuer's; only the grant varies.
+fn every_other_denial_is_reported_as_invalid_with_the_bounded_error_text() {
+    // The verifier under test is always the honest issuer's; only the grant
+    // varies. Every grant claims an expiry of 100 and is asked about at 250:
+    // an invalid grant is reported `Invalid` even once its claimed expiry has
+    // passed, because it never got as far as the expiry check. One case per
+    // refusal branch after the wire limits: nine in all.
     let honest = CapabilityIssuer::from_seed([9u8; 32]).public_key();
-    let cases: Vec<(GrantToken, Vec<u8>)> = vec![
-        // A grant signed by another issuer, presented to the honest verifier.
+    let oversized = "x".repeat(65_536);
+    let mut cases: Vec<(&str, &str, GrantToken)> = vec![(
+        "a grant signed by another issuer",
+        "issuer key",
+        CapabilityIssuer::from_seed([8u8; 32])
+            .issue_grant(alice(), &[read()])
+            .expect("issued"),
+    )];
+    {
+        let (mut token, _, _) = expired_setup();
+        token.signature[0] ^= 1;
+        cases.push(("a corrupted signature", "bad grant signature", token));
+    }
+    {
+        let (mut token, _, _) = expired_setup();
+        token.signature = vec![0u8; 10];
+        cases.push((
+            "a signature of the wrong length",
+            "invalid grant signature length",
+            token,
+        ));
+    }
+    for (what, reason, partition) in [
+        ("a partition out of range", "part exceeds 255", vec![300]),
         (
-            CapabilityIssuer::from_seed([8u8; 32])
-                .issue_grant(alice(), &[read()])
-                .expect("issued"),
-            honest.clone(),
+            "a partition that is not weakly decreasing",
+            "parts are not weakly decreasing",
+            vec![1, 2],
         ),
-        // A corrupted signature.
-        {
-            let (mut token, _, _) = expired_setup();
-            token.signature[0] ^= 1;
-            (token, honest.clone())
-        },
-        // A partition that is out of range.
-        {
-            let (mut token, _, _) = expired_setup();
-            token.capabilities[0].partition = vec![300];
-            (token, honest.clone())
-        },
-        // A partition that is not weakly decreasing.
-        {
-            let (mut token, _, _) = expired_setup();
-            token.capabilities[0].partition = vec![1, 2];
-            (token, honest)
-        },
-    ];
+        ("a 256-element partition", "more than 255 parts", vec![1; 256]),
+    ] {
+        let (mut token, _, _) = expired_setup();
+        token.capabilities[0].partition = partition;
+        cases.push((what, reason, token));
+    }
+    {
+        let (mut token, _, _) = expired_setup();
+        token.principal = PrincipalId::new(oversized.clone()).expect("valid id");
+        cases.push((
+            "a 65,536-byte claimed principal",
+            "grant principal byte length exceeds wire limit of 65535",
+            token,
+        ));
+    }
+    {
+        let (mut token, _, _) = expired_setup();
+        token.capabilities[0].id = CapabilityId::new(oversized.clone()).expect("valid id");
+        cases.push((
+            "a 65,536-byte claimed capability id",
+            "grant capability ID byte length exceeds wire limit of 65535",
+            token,
+        ));
+    }
+    {
+        let (mut token, _, _) = expired_setup();
+        token.capabilities = vec![token.capabilities[0].clone(); 65_536];
+        cases.push((
+            "65,536 claimed capabilities",
+            "grant capability count exceeds wire limit of 65535",
+            token,
+        ));
+    }
+    assert_eq!(cases.len(), 9);
 
-    for (token, public_key) in &cases {
+    for (what, refused_by, token) in &cases {
         let audit = Arc::new(InMemoryAudit::new());
-        let verifier = GrantVerifier::new(public_key.clone())
+        let verifier = GrantVerifier::new(honest.clone())
             .expect("valid key")
             .with_token_audit_sink(audit.clone());
 
-        let error = verifier.verify_at(token, 0).expect_err("denied");
-        assert!(!matches!(error, SchubertError::GrantExpired { .. }));
+        let before = millis();
+        let error = verifier.verify_at(token, 250).expect_err("denied");
+        let after = millis();
+        assert!(
+            !matches!(error, SchubertError::GrantExpired { .. }),
+            "{what}: asked about at 250, an invalid grant is not an expired one"
+        );
+        let text = error.to_string();
+        assert!(text.contains(refused_by), "{what}: unexpected error {text}");
+        if let SchubertError::InvalidGrantPartition { partition, .. } = &error {
+            assert_eq!(partition, &token.capabilities[0].partition, "{what}");
+        }
 
         let events = audit.token_events();
-        assert_eq!(events.len(), 1);
-        let TokenEvent::GrantDenied { principal, nonce, reason, .. } = &events[0] else {
-            panic!("expected GrantDenied, got {:?}", events[0]);
+        let [TokenEvent::GrantDenied { principal, nonce, reason, timestamp }] = &events[..] else {
+            panic!("{what}: expected one GrantDenied, got {events:?}");
         };
-        assert_eq!(principal, &token.principal);
-        assert_eq!(*nonce, token.nonce);
-        assert_eq!(*reason, TokenDenial::Invalid(error.to_string()));
+        assert_eq!(principal, &head(token.principal.as_str()), "{what}");
+        assert_eq!(*nonce, token.nonce, "{what}");
+        assert_eq!(*reason, TokenDenial::Invalid { reason: head(&text) }, "{what}");
+        assert!(before <= *timestamp && *timestamp <= after, "{what}: timestamp {timestamp}");
+        assert_eq!(events[0].timestamp(), *timestamp);
     }
 }
 
@@ -1085,16 +1613,23 @@ fn a_denial_reports_the_claimed_principal_of_an_unverified_token() {
     let (mut token, verifier, audit) = expired_setup();
     token.principal = mallory();
 
-    verifier.verify_at(&token, 0).expect_err("signature no longer matches");
+    let before = millis();
+    let error = verifier
+        .verify_at(&token, 0)
+        .expect_err("signature no longer matches");
+    let after = millis();
 
     let events = audit.token_events();
     assert_eq!(events.len(), 1);
-    let TokenEvent::GrantDenied { principal, nonce, reason, .. } = &events[0] else {
-        panic!("expected GrantDenied, got {:?}", events[0]);
+    let [TokenEvent::GrantDenied { principal, nonce, reason, timestamp }] = &events[..] else {
+        panic!("expected one GrantDenied, got {events:?}");
     };
-    assert_eq!(principal, &mallory());
+    // Short enough to be kept whole — and still only a claim.
+    assert_eq!(principal, &BoundedText::whole("mallory"));
+    assert!(!principal.is_truncated());
     assert_eq!(*nonce, [7u8; 16]);
-    assert!(matches!(reason, TokenDenial::Invalid(_)));
+    assert_eq!(*reason, TokenDenial::Invalid { reason: head(&error.to_string()) });
+    assert!(before <= *timestamp && *timestamp <= after, "timestamp {timestamp}");
 }
 
 #[cfg(feature = "policy")]
@@ -1143,7 +1678,7 @@ fn under_policy(
 
 #[cfg(feature = "policy")]
 #[test]
-fn policy_refusal_is_reported_with_the_refused_capability_and_signs_nothing() {
+fn policy_refusal_is_reported_with_the_refused_capability_and_reports_no_issuance() {
     let audit = Arc::new(InMemoryAudit::new());
     let issuer = CapabilityIssuer::from_seed([9u8; 32]).with_token_audit_sink(audit.clone());
 
@@ -1161,8 +1696,8 @@ fn policy_refusal_is_reported_with_the_refused_capability_and_signs_nothing() {
     let TokenEvent::PolicyDenied { principal, capability, timestamp } = &events[0] else {
         panic!("expected PolicyDenied, got {:?}", events[0]);
     };
-    assert_eq!(principal, &alice());
-    assert_eq!(*capability, Some(id("manage")));
+    assert_eq!(principal, &BoundedText::whole("alice"));
+    assert_eq!(*capability, Some(BoundedText::whole("manage")));
     assert!(before <= *timestamp && *timestamp <= after, "timestamp {timestamp}");
     assert_eq!(events[0].timestamp(), *timestamp);
 }
@@ -1185,8 +1720,8 @@ fn policy_refusal_for_an_absent_principal_names_the_first_requested_capability()
     let TokenEvent::PolicyDenied { principal, capability, .. } = &events[0] else {
         panic!("expected PolicyDenied, got {:?}", events[0]);
     };
-    assert_eq!(principal, &mallory());
-    assert_eq!(*capability, Some(id("read")));
+    assert_eq!(principal, &BoundedText::whole("mallory"));
+    assert_eq!(*capability, Some(BoundedText::whole("read")));
 }
 
 #[cfg(feature = "policy")]
@@ -1207,7 +1742,7 @@ fn policy_refusal_for_an_absent_principal_and_an_empty_request_has_no_capability
     let TokenEvent::PolicyDenied { principal, capability, .. } = &events[0] else {
         panic!("expected PolicyDenied, got {:?}", events[0]);
     };
-    assert_eq!(principal, &mallory());
+    assert_eq!(principal, &BoundedText::whole("mallory"));
     assert_eq!(*capability, None);
 }
 
@@ -1326,7 +1861,7 @@ fn one_sink_records_a_grant_lifecycle_in_call_order() {
     let TokenEvent::GrantDenied { principal, nonce, reason, timestamp } = &events[3] else {
         panic!("expected GrantDenied, got {:?}", events[3]);
     };
-    assert_eq!(principal, &alice());
+    assert_eq!(principal, &BoundedText::whole("alice"));
     assert_eq!(*nonce, [7u8; 16]);
     assert_eq!(*reason, TokenDenial::Expired { expires_at: 100, now: 250 });
     assert_eq!(*timestamp, stamps[3]);
@@ -1385,6 +1920,257 @@ fn clones_of_a_state_share_its_sink() {
     assert!(matches!(events[0], TokenEvent::GrantRevoked { nonce, .. } if nonce == [4u8; 16]));
     assert!(matches!(events[1], TokenEvent::RevocationChecked { nonce, revoked: false, .. } if nonce == [4u8; 16]));
 }
+
+#[test]
+fn an_invalid_denial_carries_at_most_the_bound_of_the_claimed_principal() {
+    // 255 one-byte characters, then a two-byte one that no longer fits: the
+    // cut ends on the character boundary at 255.
+    let claimed = format!("{}é{}", "a".repeat(255), "z".repeat(50));
+    let (mut token, verifier, audit) = expired_setup();
+    token.principal = PrincipalId::new(claimed.clone()).expect("valid id");
+
+    let before = millis();
+    let error = verifier
+        .verify_at(&token, 0)
+        .expect_err("signature no longer matches");
+    let after = millis();
+
+    let events = audit.token_events();
+    let [TokenEvent::GrantDenied { principal, nonce, reason, timestamp }] = &events[..] else {
+        panic!("expected one GrantDenied, got {events:?}");
+    };
+    assert_eq!(
+        principal,
+        &BoundedText {
+            text: "a".repeat(255),
+            original_bytes: claimed.len()
+        }
+    );
+    assert!(principal.is_truncated());
+    assert_eq!(*nonce, [7u8; 16]);
+    assert_eq!(*reason, TokenDenial::Invalid { reason: head(&error.to_string()) });
+    assert!(!matches!(error, SchubertError::GrantExpired { .. }));
+    assert!(before <= *timestamp && *timestamp <= after, "timestamp {timestamp}");
+    assert_eq!(events[0].timestamp(), *timestamp);
+}
+
+#[test]
+fn an_expired_denial_carries_an_authentic_principal_whole() {
+    let issuer = CapabilityIssuer::from_seed([9u8; 32]);
+    let audit = Arc::new(InMemoryAudit::new());
+    let verifier = GrantVerifier::new(issuer.public_key())
+        .expect("valid key")
+        .with_token_audit_sink(audit.clone());
+    // Longer than the bound for unvalidated text, and within the wire limit:
+    // the issuer signed it, so the verifier carries it whole.
+    let token = issuer
+        .issue_grant_with_options(
+            PrincipalId::new("p".repeat(300)).expect("valid id"),
+            &[read()],
+            options(7, Some(100)),
+        )
+        .expect("issued");
+
+    verifier.verify_at(&token, 250).expect_err("expired");
+
+    let events = audit.token_events();
+    let [TokenEvent::GrantDenied { principal, nonce, reason, .. }] = &events[..] else {
+        panic!("expected one GrantDenied, got {events:?}");
+    };
+    assert_eq!(principal, &BoundedText::whole("p".repeat(300)));
+    assert_eq!(principal.original_bytes, 300);
+    assert!(!principal.is_truncated());
+    assert_eq!(*nonce, [7u8; 16]);
+    assert_eq!(*reason, TokenDenial::Expired { expires_at: 100, now: 250 });
+}
+
+#[test]
+fn an_invalid_denial_carries_at_most_the_bound_of_the_error_text() {
+    // The partition error quotes the whole partition, and this one is long.
+    let (mut token, verifier, audit) = expired_setup();
+    token.capabilities[0].partition = vec![1; 256];
+
+    let error = verifier.verify_at(&token, 0).expect_err("partition too long");
+    let text = error.to_string();
+    assert!(matches!(error, SchubertError::InvalidGrantPartition { .. }));
+    assert!(
+        text.len() > BoundedText::MAX_BYTES,
+        "the rendered error is {} bytes",
+        text.len()
+    );
+
+    let events = audit.token_events();
+    let [TokenEvent::GrantDenied { reason, .. }] = &events[..] else {
+        panic!("expected one GrantDenied, got {events:?}");
+    };
+    let TokenDenial::Invalid { reason } = reason else {
+        panic!("expected Invalid, got {reason:?}");
+    };
+    assert_eq!(reason.text.len(), 256);
+    assert_eq!(reason.original_bytes, text.len());
+    assert!(reason.is_truncated());
+    assert!(text.starts_with(&reason.text));
+}
+
+#[test]
+fn single_capability_issuance_is_not_reported() {
+    let audit = Arc::new(InMemoryAudit::new());
+    let issuer = CapabilityIssuer::from_seed([9u8; 32]).with_token_audit_sink(audit.clone());
+
+    issuer.issue(alice(), id("read")).expect("issued");
+    issuer
+        .issue_batch(&[(alice(), id("read")), (mallory(), id("write"))])
+        .expect("issued");
+
+    assert!(audit.token_events().is_empty());
+}
+
+#[test]
+fn tombstones_arriving_by_merge_are_not_reported() {
+    let audit = Arc::new(InMemoryAudit::new());
+    let mut local = CrdtState::new(2, 4)
+        .expect("valid")
+        .with_token_audit_sink(audit.clone());
+    let mut remote = CrdtState::new(2, 4).expect("valid");
+    let nonce = [4u8; 16];
+
+    remote.revoke_grant(nonce, "node-b", 0).expect("revoked");
+    assert!(!local.is_grant_revoked(&nonce));
+    assert_eq!(audit.token_events().len(), 1);
+
+    local.merge(&remote);
+
+    assert!(local.is_grant_revoked(&nonce));
+    let events = audit.token_events();
+    assert!(
+        matches!(
+            &events[..],
+            [
+                TokenEvent::RevocationChecked { revoked: false, .. },
+                TokenEvent::RevocationChecked { revoked: true, .. }
+            ]
+        ),
+        "only the two checks are the local state's to report: {events:?}"
+    );
+}
+
+/// A sink that panics on `GrantRevoked` and records everything else.
+struct PanicOnRevoke(InMemoryAudit);
+
+impl TokenAuditSink for PanicOnRevoke {
+    fn record_token(&self, event: &TokenEvent) -> schubert::Result<()> {
+        match event {
+            TokenEvent::GrantRevoked { .. } => panic!("sink panicked on {event:?}"),
+            TokenEvent::GrantIssued { .. }
+            | TokenEvent::GrantDenied { .. }
+            | TokenEvent::PolicyDenied { .. }
+            | TokenEvent::RevocationChecked { .. } => self.0.record_token(event),
+        }
+    }
+}
+
+#[test]
+fn a_revoke_stands_when_its_sink_panics() {
+    let sink = Arc::new(PanicOnRevoke(InMemoryAudit::new()));
+    let mut state = CrdtState::new(2, 4)
+        .expect("valid")
+        .with_token_audit_sink(sink.clone());
+    let nonce = [4u8; 16];
+
+    // The panic is not caught — and by then the tombstone is already in.
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.revoke_grant(nonce, "node-a", 0)
+    }));
+    assert!(caught.is_err(), "a panicking sink unwinds the caller");
+    assert!(state.is_grant_revoked(&nonce));
+
+    let events = sink.0.token_events();
+    assert!(matches!(
+        &events[..],
+        [TokenEvent::RevocationChecked {
+            nonce: seen,
+            revoked: true,
+            ..
+        }] if *seen == nonce
+    ));
+}
+
+#[test]
+fn audited_components_keep_their_auto_traits_and_record_stays_unambiguous() {
+    use schubert::AccessDecision;
+    use schubert::audit::{AuditSink, DecisionRecord};
+
+    // What downstream code could rely on before this unit: the three types
+    // were `Send + Sync + UnwindSafe + RefUnwindSafe`. A sink field must not
+    // take that away, with or without a sink installed.
+    fn keeps<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+    keeps::<CapabilityIssuer>();
+    keeps::<GrantVerifier>();
+    keeps::<CrdtState>();
+    keeps::<Arc<dyn TokenAuditSink>>();
+
+    // One `InMemoryAudit` is both sinks, and each call names exactly one method.
+    let audit = InMemoryAudit::new();
+    let decision = DecisionRecord {
+        principal: alice(),
+        capabilities: vec![id("read")],
+        decision: AccessDecision::Denied,
+        timestamp: 0,
+    };
+    let event = TokenEvent::GrantRevoked {
+        nonce: [0u8; 16],
+        timestamp: 0,
+    };
+    audit.record(&decision).expect("the decision sink is unchanged");
+    audit.record_token(&event).expect("the token sink has its own name");
+    let records = audit.records();
+    let [record] = &records[..] else {
+        panic!("expected one decision record, got {records:?}");
+    };
+    assert_eq!(record.principal, decision.principal);
+    assert_eq!(record.capabilities, decision.capabilities);
+    assert_eq!(record.decision, decision.decision);
+    assert_eq!(record.timestamp, decision.timestamp);
+    assert_eq!(audit.token_events(), [event]);
+}
+
+#[cfg(feature = "policy")]
+#[test]
+fn a_policy_denial_carries_at_most_the_bound_of_what_was_requested() {
+    let audit = Arc::new(InMemoryAudit::new());
+    let issuer = CapabilityIssuer::from_seed([9u8; 32]).with_token_audit_sink(audit.clone());
+    // Longer than the bound, shorter than the wire limits: were the policy to
+    // allow this request, the signed grant would carry both names in full.
+    let long_principal = PrincipalId::new("p".repeat(300)).expect("valid id");
+    let long_capability = (CapabilityId::new("c".repeat(300)).expect("valid id"), vec![1]);
+
+    let before = millis();
+    let refused = under_policy(&issuer, long_principal, &[long_capability]);
+    let after = millis();
+
+    assert!(matches!(
+        &refused,
+        Err(SchubertError::GrantDeniedByPolicy { principal, capability })
+            if principal.len() == 300 && capability.len() == 300
+    ));
+    let events = audit.token_events();
+    let [TokenEvent::PolicyDenied { principal, capability, timestamp }] = &events[..] else {
+        panic!("expected one PolicyDenied, got {events:?}");
+    };
+    assert_eq!(
+        (principal.text.len(), principal.original_bytes),
+        (256, 300)
+    );
+    assert!(principal.is_truncated());
+    assert_eq!(
+        (capability.as_ref().map(|c| c.text.len()), capability.as_ref().map(|c| c.original_bytes)),
+        (Some(256), Some(300))
+    );
+    assert!(capability.as_ref().is_some_and(|c| c.is_truncated()));
+    assert!(before <= *timestamp && *timestamp <= after, "timestamp {timestamp}");
+    assert_eq!(events[0].timestamp(), *timestamp);
+}
+
 ````
 
 Notes on C4 (binding, they resolve the places a literal transcription could
@@ -1393,6 +2179,10 @@ drift):
 - Attributes may be written in either order (`#[test] #[cfg(feature =
   "policy")]` or the reverse); keep them as written.
 - `grant_cap`-style helpers are not used; the file defines its own.
+- `PanicOnRevoke` is defined where it is written, between T22 and T23.
+- `head` re-states the library's cut to give the tests their expected
+  values. The library's own cut is pinned by the five `BoundedText` doc tests
+  and by the explicit byte counts in T18, T19, T20 and T25.
 
 ### C5 — `docs/adr/0004-token-lifecycle-audit.md` (new, verbatim)
 
@@ -1412,10 +2202,14 @@ The token layer reports its lifecycle through a second, separate sink:
 1. **A separate trait, `TokenAuditSink`.** `AuditSink` records access
    *decisions* — a `DecisionRecord` wrapping an `AccessDecision` — a shape
    with no honest variant for "a grant expired". A separate trait is purely
-   additive: existing sinks and implementors are untouched.
+   additive: existing sinks and implementors are untouched. Its one method is
+   `record_token`, not `record`, so one type can implement both traits
+   without an ambiguous call; and a sink is `UnwindSafe` and `RefUnwindSafe`,
+   so the components that hold one stay so, as they were.
 2. **Five events, one per transition.** `GrantIssued` (each grant signed),
-   `GrantDenied` (each failed verification — `Expired { expires_at, now }` or
-   `Invalid(String)`), `PolicyDenied` (a refused request; nothing is signed),
+   `GrantDenied` (each failed verification, a clock `verify` could not read
+   included — `Expired { expires_at, now }` or `Invalid { reason }`),
+   `PolicyDenied` (a refused request; nothing is signed),
    `GrantRevoked` (each `revoke_grant` call), `RevocationChecked` (each
    `is_grant_revoked` call, whichever way it answered).
 3. **After the outcome, fail-open.** The component decides first, then offers
@@ -1423,6 +2217,10 @@ The token layer reports its lifecycle through a second, separate sink:
    keeps for decisions. A panic inside a sink is not caught: the decision
    audit does not catch one either, and `catch_unwind` would give the token
    path a guarantee the decision path lacks.
+
+   Fail-open is about the *result*. The call is synchronous — a slow sink
+   delays the caller — and a panic unwinds it after whatever the operation
+   had already done: a tombstone, for instance, is already in place.
 4. **Injected per component.** `with_token_audit_sink` on `CapabilityIssuer`,
    `GrantVerifier` and `CrdtState`. No global or thread-local sink: the
    dependency is explicit and testable, and passing one `Arc` to several
@@ -1431,7 +2229,13 @@ The token layer reports its lifecycle through a second, separate sink:
    after the signature verified (ADR-0001 rule 2), so its `principal` is
    authentic. `Invalid` copies `principal` and `nonce` from a token that
    failed verification: they are the bearer's claim. Sinks treat them as
-   untrusted input — bounded, escaped, never read as instructions.
+   untrusted input — escaped, never read as instructions.
+6. **The crate bounds what an event repeats, before an event exists.** Text
+   the crate had validated — the principal of a grant it signed, or whose
+   signature it verified — is carried whole. Text it had not — a failed
+   grant's claimed principal, the error text of its refusal, what a policy
+   request named — is cut to 256 bytes as a `BoundedText`, which keeps the
+   original length and says whether it cut.
 
 ## What is deliberately not reported
 
@@ -1446,22 +2250,26 @@ The token layer reports its lifecycle through a second, separate sink:
 
 ## Consequences
 
-- With no sink installed nothing is built, offered, or changed — the
-  components behave exactly as before.
-- Denial events carry unverified principal strings; a sink must bound and
-  escape them.
+- With no sink installed nothing is offered and no outcome changes — the
+  components behave exactly as before. (The event closure is not even called;
+  that is a property of the code, not something a test can observe.)
+- Denial events carry unverified principal strings, cut to 256 bytes by the
+  crate; a sink must still escape them.
+- Event timestamps come from the crate's clock and are `0` where it has no
+  reading: on wasm32, or when the system clock is before the epoch.
 - `Debug` output of the three audited types gains a `token_audit` field that
   says only whether a sink is installed.
 - `RevocationChecked` fires on every `is_grant_revoked` call; a deployment
   that polls the check at a high rate gets one event per call.
-- `revoke_grant` is idempotent in state and not in audit: repeating the call
-  repeats the event.
+- `revoke_grant` is idempotent in tombstone membership only. Repeating it
+  repeats the event and advances the caller's version vector, as it always
+  did; the audit adds no second effect.
 - `TokenAuditSink` requires the `std` feature, as `AuditSink` does.
 
 ## References
 
 - `docs/plans/2026-09-14-v0.6.0-sprint-plan.md` — item A5.
-- `src/audit.rs` — `TokenEvent`, `TokenDenial`, `TokenAuditSink`.
+- `src/audit.rs` — `TokenEvent`, `TokenDenial`, `BoundedText`, `TokenAuditSink`.
 - ADR-0001 — verification order; inclusive expiry boundary.
 - ADR-0002 — tombstone registry keyed by the issuance nonce.
 ````
@@ -1495,7 +2303,7 @@ let state = CrdtState::new(2, 4)?.with_token_audit_sink(audit.clone());
 | Event | Offered by | When |
 |---|---|---|
 | `GrantIssued` | `CapabilityIssuer` | each grant signed — `issue_grant`, `issue_grant_with_expiry`, `issue_grant_with_options`, `issue_grant_under_policy` |
-| `GrantDenied` | `GrantVerifier` | each `verify` / `verify_at` that fails — `Expired { expires_at, now }` or `Invalid(String)` |
+| `GrantDenied` | `GrantVerifier` | each `GrantVerifier::verify` / `verify_at` that fails — expired, invalid, or a clock `verify` could not read: `Expired { expires_at, now }` or `Invalid { reason }` |
 | `PolicyDenied` | `issue_grant_under_policy` | the policy refuses a request; nothing is signed |
 | `GrantRevoked` | `CrdtState::revoke_grant` | each call, even if the tombstone already existed |
 | `RevocationChecked` | `CrdtState::is_grant_revoked` | each call, whichever way it answered |
@@ -1505,25 +2313,32 @@ Three rules, the first two shared with the decision audit
 
 - **After the outcome.** A sink can neither cause nor prevent what it records.
 - **Fail-open.** A sink's error is discarded; with no sink installed nothing
-  is built or offered.
+  is offered. The call is synchronous, and a panic in a sink is not caught.
 - **An event asserts only what was established.** `Expired` is raised only
   after the signature verified, so its `principal` is authentic. `Invalid`
   copies the `principal` from a token that failed verification — the bearer's
   claim. Treat it as untrusted input.
+- **The crate bounds what an event repeats.** Validated text is carried whole;
+  unvalidated text — a failed grant's claimed principal and error text, what
+  a refused policy request named — comes as a `BoundedText`: at most 256
+  bytes, with the original length kept.
 
 Not reported: grants that pass verification, single-capability `CapabilityToken`s,
 tombstones that arrive by `merge`, and `AccessController::revoke`.
 ````
 
 **C6.2** `book/src/api/crypto.md`: insert after the paragraph that ends
-`fails verification.` (in "Verifying Tokens"):
+`A token whose fields are altered after signing fails verification.` (in
+"Verifying Tokens" — the Security Properties bullet ends in those words too;
+that is not the place):
 
 ```markdown
 
-> Added in 0.6.0 — not in published 0.5. Every failed `verify` / `verify_at`
-> is offered to the verifier's token-audit sink as a `TokenEvent::GrantDenied`
-> (`Expired { expires_at, now }` or `Invalid`); a grant that passes is not
-> reported. See [Token Lifecycle Events](audit.md#token-lifecycle-events).
+> Added in 0.6.0 — not in published 0.5. Every grant that fails
+> `GrantVerifier::verify` or `GrantVerifier::verify_at` — expired, invalid, or
+> a clock `verify` could not read — is offered to the verifier's token-audit
+> sink as a `TokenEvent::GrantDenied` (`Expired { expires_at, now }` or
+> `Invalid { reason }`); a grant that passes is not reported. See [Token Lifecycle Events](audit.md#token-lifecycle-events).
 ```
 
 **C6.3** `book/src/guide/crdt.md`: insert before the line
@@ -1550,108 +2365,163 @@ as the **first** item of that list:
   `RevocationChecked` — from the components that decide them. Install one with
   `with_token_audit_sink` on `CapabilityIssuer`, `GrantVerifier`, or
   `CrdtState`; `InMemoryAudit` implements the new trait. Events are offered
-  after the outcome and a failing sink changes nothing. With no sink installed
-  nothing is built, offered, or changed.
+  after the outcome; a failing sink changes no result (the call is
+  synchronous, and a panic in a sink is not caught). Text an event repeats
+  from an unvalidated grant or request is a `audit::BoundedText` — at most
+  256 bytes, with the original length kept. With no sink installed nothing is
+  offered.
 ```
 
 ## Tests
 
-All in `tests/token_lifecycle_audit.rs` (C4), plus five doc tests (on
-`TokenEvent::timestamp`, `TokenAuditSink`, and
-`CrdtState::with_token_audit_sink` — which run under default features — and on
-`CapabilityIssuer::with_token_audit_sink` and
-`GrantVerifier::with_token_audit_sink`, which run only with `crypto`). Each
-test below lists every assertion it makes; a test that
+Two layers. In `src/crypto.rs`, one unit test (U1) drives the private clock
+seam. In `tests/token_lifecycle_audit.rs` (C4), 25 integration tests — every
+assertion through the public interface — plus 12 doc tests: ten run under
+default features (nine in `src/audit.rs`, one in `src/crdt.rs`) and two, in
+`src/crypto.rs`, only with `crypto`. Six of the `audit.rs` examples need no
+`std` at all. Each test below lists every assertion it makes; a test that
 omits one is not the contract's test.
 
 | # | Test | Gate | Asserts |
 |---|---|---|---|
 | T1 | `grant_issuance_is_reported_with_the_token_fields` | — | one event; it is `GrantIssued`; `principal == alice`; `nonce == token.nonce == [7;16]`; `expires_at == Some(100) == token.expires_at`; `before <= timestamp <= after`; `timestamp()` equals the field |
 | T2 | `every_grant_issuance_path_reports_exactly_one_event` | — | for each of `issue_grant`, `issue_grant_with_expiry`, `issue_grant_with_options`: exactly one event, `GrantIssued`, `principal == alice`, `nonce == token.nonce`, `expires_at == token.expires_at`; `issue_grant` → `None`; `issue_grant_with_expiry(100)` → `Some(100)` |
-| T3 | `a_refused_issuance_reports_nothing` | — | `issue_grant` refuses a `[300]` partition and a `[1, 2]` partition (`Err(InvalidGrantPartition { .. })`), and a 65,536-byte principal, 65,536 capabilities, and a 65,536-byte capability id (`Err(CryptoVerificationFailed(_))`); every request is `Err`; no events — one input on each of the function's four refusal paths |
-| T4 | `an_expired_grant_is_reported_once_with_both_instants` | — | `verify_at(token, 250)` → `Err(GrantExpired { expires_at: 100, now: 250 })`; one event; `GrantDenied` with `principal == alice`, `nonce == [7;16]`, `reason == Expired { expires_at: 100, now: 250 }`, `before <= timestamp <= after`, `timestamp()` equals the field |
-| T5 | `every_other_denial_is_reported_as_invalid_with_the_error_text` | — | for each of: foreign issuer, corrupted signature, `[300]` partition, `[1, 2]` partition: `verify_at(token, 0)` is `Err(e)` and `e` is not `GrantExpired`; one event; `GrantDenied` with `principal == token.principal`, `nonce == token.nonce`, `reason == Invalid(e.to_string())` |
+| T3 | `a_refused_issuance_reports_nothing` | — | `issue_grant` refuses a `[300]` partition, a `[1, 2]` partition, and a 256-element partition (`Err(InvalidGrantPartition { .. })`), and a 65,536-byte principal, 65,536 capabilities, and a 65,536-byte capability id (`Err(CryptoVerificationFailed(_))`); all six are `Err`; no events — one input for each of the function's six leaf refusal branches (three in the wire-limit check, three in the partition check) |
+| T4 | `an_expired_grant_is_reported_once_with_both_instants` | — | `verify_at(token, 250)` → `Err(GrantExpired { expires_at: 100, now: 250 })`; one event; `GrantDenied` with `principal == BoundedText::whole("alice")`, `nonce == [7;16]`, `reason == Expired { expires_at: 100, now: 250 }`, `before <= timestamp <= after`, `timestamp()` equals the field |
+| T5 | `every_other_denial_is_reported_as_invalid_with_the_bounded_error_text` | — | nine invalid grants — another issuer's signature, a corrupted signature, a 10-byte signature, a `[300]` partition, a `[1, 2]` partition, a 256-element partition, a 65,536-byte claimed principal, a 65,536-byte claimed capability id, 65,536 claimed capabilities — each claiming expiry 100 and **asked about at 250**: `verify_at` is `Err(e)`, `e` is not `GrantExpired`, `e`'s text contains the fragment naming its branch (and a partition case's `e.partition` is the claimed one); one event; `GrantDenied` with `principal == head(token.principal)`, `nonce == token.nonce`, `reason == Invalid { head(e.to_string()) }`, `before <= timestamp <= after`, `timestamp()` equals the field |
 | T6 | `verify_reports_once_not_twice` | — | `verify(token)` → `GrantExpired { expires_at: 100, now }` with `now >= 100`; exactly one event |
 | T7 | `a_passing_grant_is_not_reported` | — | `verify_at(token, 99)` is `Ok` and `verified.token() == &token`; `verify(token)` is `Ok`; no events |
-| T8 | `a_denial_reports_the_claimed_principal_of_an_unverified_token` | — | after `token.principal = mallory`: `verify_at(token, 0)` is `Err`; one event; `GrantDenied` with `principal == mallory`, `nonce == [7;16]`, `reason` is `Invalid(_)` |
-| T9 | `policy_refusal_is_reported_with_the_refused_capability_and_signs_nothing` | policy | result is `Err(GrantDeniedByPolicy { principal: "alice", capability: "manage" })`; one event; `PolicyDenied` with `principal == alice`, `capability == Some("manage")`, `before <= timestamp <= after`, `timestamp()` equals the field |
-| T10 | `policy_refusal_for_an_absent_principal_names_the_first_requested_capability` | policy | result is `Err(GrantDeniedByPolicy { principal: "mallory", capability: "read" })`; one event; `PolicyDenied` with `principal == mallory`, `capability == Some("read")` |
-| T11 | `policy_refusal_for_an_absent_principal_and_an_empty_request_has_no_capability` | policy | result is `Err(GrantDeniedByPolicy { principal: "mallory", capability: "" })`; one event; `PolicyDenied` with `principal == mallory`, `capability == None` |
+| T8 | `a_denial_reports_the_claimed_principal_of_an_unverified_token` | — | after `token.principal = mallory`: `verify_at(token, 0)` is `Err`; one event; `GrantDenied` with `principal == BoundedText::whole("mallory")` and not truncated, `nonce == [7;16]`, `reason == Invalid { head(e.to_string()) }`, `before <= timestamp <= after` |
+| T9 | `policy_refusal_is_reported_with_the_refused_capability_and_reports_no_issuance` | policy | result is `Err(GrantDeniedByPolicy { principal: "alice", capability: "manage" })`; one event; `PolicyDenied` with `principal == BoundedText::whole("alice")`, `capability == Some(whole("manage"))`, `before <= timestamp <= after`, `timestamp()` equals the field |
+| T10 | `policy_refusal_for_an_absent_principal_names_the_first_requested_capability` | policy | result is `Err(GrantDeniedByPolicy { principal: "mallory", capability: "read" })`; one event; `PolicyDenied` with `principal == whole("mallory")`, `capability == Some(whole("read"))` |
+| T11 | `policy_refusal_for_an_absent_principal_and_an_empty_request_has_no_capability` | policy | result is `Err(GrantDeniedByPolicy { principal: "mallory", capability: "" })`; one event; `PolicyDenied` with `principal == whole("mallory")`, `capability == None` |
 | T12 | `a_successful_policy_issuance_reports_only_the_grant` | policy | exactly one event; `GrantIssued` with `principal == alice`, `nonce == token.nonce`, `expires_at == None` |
 | T13 | `revoking_reports_once_per_call_even_when_already_tombstoned` | — | first `revoke_grant` → one `GrantRevoked { nonce }` with `before <= timestamp <= after` and `timestamp()` equal to the field; second call → still `Ok`, state still reports revoked; three events: `[GrantRevoked, GrantRevoked, RevocationChecked { revoked: true }]`, all with the nonce |
 | T14 | `a_tombstone_check_reports_the_answer_either_way` | — | first check → one `RevocationChecked { nonce: [5;16], revoked: false }` with `before <= timestamp <= after` and `timestamp()` equal to the field; after revoking `[6;16]` and checking it → three events, the last `RevocationChecked { nonce: [6;16], revoked: true }` |
-| T15 | `one_sink_records_a_grant_lifecycle_in_call_order` | — | after issue → verify(99) → revoke → check → verify(250): exactly four events in this order — `GrantIssued { alice, [7;16], Some(100) }`, `GrantRevoked { [7;16] }`, `RevocationChecked { [7;16], true }`, `GrantDenied { alice, [7;16], Expired { 100, 250 } }`; every `timestamp()` > 0 and equal to that event's `timestamp` field |
+| T15 | `one_sink_records_a_grant_lifecycle_in_call_order` | — | after issue → verify(99) → revoke → check → verify(250): exactly four events in this order — `GrantIssued { alice, [7;16], Some(100) }`, `GrantRevoked { [7;16] }`, `RevocationChecked { [7;16], true }`, `GrantDenied { whole("alice"), [7;16], Expired { 100, 250 } }`; every `timestamp()` > 0 and equal to that event's `timestamp` field |
 | T16 | `a_failing_sink_changes_no_outcome` | policy optional | with a sink that refuses everything: issuance is `Ok` and byte-identical (`to_bytes`) to a sink-less issuer's; `verify_at(99)` is `Ok`; `verify_at(250)` is `Err(GrantExpired { 100, 250 })`; `revoke_grant` is `Ok`; the check answers `true`; with `policy`, the refusal is `Err(GrantDeniedByPolicy { .. })`; the sink was offered exactly `4` events (`5` with `policy`) |
 | T17 | `clones_of_a_state_share_its_sink` | — | revoking on a clone records; the original still answers `false`; two events: `GrantRevoked { [4;16] }`, then `RevocationChecked { [4;16], false }` |
+| T18 | `an_invalid_denial_carries_at_most_the_bound_of_the_claimed_principal` | — | with a claimed principal of 255 `a`s then `é` then 50 `z`s (307 bytes): `verify_at(token, 0)` is `Err` and not `GrantExpired`; one event; `GrantDenied` with `principal == { text: 255 `a`s, original_bytes: 307 }` and `is_truncated()`; `nonce == [7;16]`; `reason == Invalid { head(e.to_string()) }`; `before <= timestamp <= after`; `timestamp()` equals the field |
+| T19 | `an_expired_denial_carries_an_authentic_principal_whole` | — | a signed 300-byte principal, expired: one event; `GrantDenied` with `principal == whole(300 `p`s)`, `original_bytes == 300`, not truncated, `nonce == [7;16]`, `reason == Expired { 100, 250 }` |
+| T20 | `an_invalid_denial_carries_at_most_the_bound_of_the_error_text` | — | a 256-element partition: `verify_at` is `Err(InvalidGrantPartition { .. })` and its text is longer than `MAX_BYTES`; one event; `GrantDenied` whose `Invalid.reason` has `text.len() == 256` (a literal), `original_bytes == error text length`, `is_truncated()`, and is a prefix of the error text |
+| T21 | `single_capability_issuance_is_not_reported` | — | `issue` and `issue_batch` both `Ok`; no events |
+| T22 | `tombstones_arriving_by_merge_are_not_reported` | — | a local check before the merge → one event; after `merge` of a state holding the tombstone: the state answers `true`, and exactly two events, both `RevocationChecked` (`false`, then `true`) |
+| T23 | `a_revoke_stands_when_its_sink_panics` | — | with a sink that panics on `GrantRevoked`: `catch_unwind(revoke_grant)` is `Err` (the panic propagates); the state answers `true` (the tombstone was already in); the sink recorded only that one check |
+| T24 | `audited_components_keep_their_auto_traits_and_record_stays_unambiguous` | — | compiles: `CapabilityIssuer`, `GrantVerifier`, `CrdtState` and `Arc<dyn TokenAuditSink>` are each `Send + Sync + UnwindSafe + RefUnwindSafe`; one `InMemoryAudit` takes `record(&decision)` and `record_token(&event)`; exactly one decision record, equal to `decision` field for field; `token_events() == [event]` |
+| T25 | `a_policy_denial_carries_at_most_the_bound_of_what_was_requested` | policy | a request naming a 300-byte principal and a 300-byte capability id: result is `Err(GrantDeniedByPolicy { .. })` with both strings 300 bytes; one event; `PolicyDenied` with `principal.text.len() == 256` (a literal), `principal.original_bytes == 300`, truncated; `capability` likewise `Some(…)` with a literal `256`; `before <= timestamp <= after`; `timestamp()` equals the field |
+| U1 | `a_clock_failure_is_refused_and_reported_once` (in `src/crypto.rs`) | crypto | a clock reading taken before the epoch is `Err`; `verify_with_clock(grant, Err(..))` is `Err(CryptoVerificationFailed(text))` with `text` starting `clock error:`; one event; `GrantDenied` with `principal == head_of("alice")`, `nonce == grant.nonce`, `reason == Invalid` starting `crypto verification failed: clock error:` and not truncated |
+
+In the table, `whole(..)` and `head(..)` are `BoundedText::whole` and the
+test's own re-statement of `BoundedText::head_of` (a cut on a character
+boundary, with the original length) — the library's cut is pinned by the five
+`BoundedText` doc tests and by the explicit numbers in T18, T19, T20 and T25.
+
+Three guarantees are **not** claimed as tested, because no public observation
+distinguishes them; they are properties of the verbatim contract text and are
+pinned by it and by review:
+
+- an event is not *built* without a sink (C1.4: the closure runs only inside
+  the `if let`);
+- `GrantIssued` is offered after signing (C2.5), and a denial after its
+  refusal is decided (C2.9) — a panicking sink cannot reveal either, since the
+  caller never gets the token or the error either way;
+- `verify` routes through the clock seam (C2.8) — covered by `dead_code` under
+  `-D warnings`, which fails the moment it does not.
 
 ## Constraints
 
 - No new dependencies; `Cargo.toml` and `Cargo.lock` untouched.
 - `// SPDX-License-Identifier: Apache-2.0` header on the new `.rs` file.
-- Exhaustive `match` on every enum: no `_ =>` arm in library code.
-- No `unwrap`, `expect`, `panic!`, or `todo!` in library code (tests and doc
-  tests may use them). The two `.lock().unwrap()` calls added to
-  `InMemoryAudit` mirror its existing `records` handling exactly.
+- Exhaustive `match` on every enum in library code: no `_ =>` arm and no
+  catch-all binding arm. `denial_of` names all 25 variants of `SchubertError`;
+  `issue_grant_under_policy` inspects no error.
+- No `unwrap`, `expect`, `panic!`, or `todo!` in library code — tests and doc
+  tests may use them. This unit adds no `.lock().unwrap()`: the new
+  `InMemoryAudit` methods take the lock without one, and the existing
+  `records` handling is not touched.
 - Every new public item has a doc comment with a summary line; every new
-  public fallible-or-nontrivial function has a runnable `# Examples` block.
-  Doc examples that need `crypto` live on items inside `src/crypto.rs`, which
+  public function — trait methods included — has a runnable `# Examples`
+  block, and every fallible one a `# Errors` section.
+- Doc examples that need `crypto` live on items inside `src/crypto.rs`, which
   is only compiled with that feature — nothing in `src/audit.rs` or
   `src/crdt.rs` may link to or name a `crypto` item as an intra-doc link.
-- The `std`-feature-off configuration must compile: every item that names
-  `TokenAuditSink`, `TokenAuditHook`, or `emit_token_event` is
-  `#[cfg(feature = "std")]`, field initializers included.
+- The `std`-feature-off configuration must compile **and its docs and
+  doctests must not regress**: every item that names `TokenAuditSink`,
+  `TokenAuditHook`, `emit_token_event`, or `offer_denial` is
+  `#[cfg(feature = "std")]`, field initializers included; no ungated doc
+  comment links to a `std`-gated item; every doctest in `src/audit.rs` runs
+  without `std`.
 - No wire-format, signature, or error-enum change. `SchubertError` gains no
-  variant.
+  variant. `GrantPolicy::may_issue`'s public behavior is unchanged.
 - Files out of bounds are listed under **Files**.
 
 ## Completion
 
 Each gate is ONE self-contained call. `<attempt>` starts at `1` and advances on
 every retry of that gate (a retry never overwrites the failed attempt's log).
-`target/gates/` is git-ignored (`git check-ignore target/gates/a5-1/test.log`
-answers 0 once the directory exists).
+`target/gates/` is git-ignored.
 
 ```bash
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo fmt --all > "$G/fmt.log" 2>&1 && cargo fmt --all --check >> "$G/fmt.log" 2>&1; rc=$?; tail -5 "$G/fmt.log"; echo "fmt.log exit=$rc"; exit $rc'
-bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test > "$G/test.log" 2>&1; rc=$?; grep -E "test result|FAILED|error|skipping|ignored|Running" "$G/test.log" | tail -30; echo "test.log exit=$rc"; exit $rc'
-bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test --features crypto > "$G/test-crypto.log" 2>&1; rc=$?; grep -E "test result|FAILED|error|skipping|ignored|Running" "$G/test-crypto.log" | tail -30; echo "test-crypto.log exit=$rc"; exit $rc'
-bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test --features crypto,policy > "$G/test-crypto-policy.log" 2>&1; rc=$?; grep -E "test result|FAILED|error|skipping|ignored|Running" "$G/test-crypto-policy.log" | tail -30; echo "test-crypto-policy.log exit=$rc"; exit $rc'
-bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test --all-features > "$G/test-all.log" 2>&1; rc=$?; grep -E "test result|FAILED|error|skipping|ignored|Running" "$G/test-all.log" | tail -30; echo "test-all.log exit=$rc"; exit $rc'
+bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test > "$G/test.log" 2>&1; rc=$?; grep -E "test result|FAILED|error|skipping|ignored|Running" "$G/test.log" | tail -40; grep -E "\.\.\. ignored" "$G/test.log" | grep -vE "axum::AuthPrincipal \(line 49\)|composition \(line 22\)|check_batch \(line 720\)|src/lib.rs - axum \(line 137\)" > "$G/ignored-unexpected.txt"; u=$(wc -l < "$G/ignored-unexpected.txt"); echo "test.log exit=$rc; newly ignored=$u"; test $rc -eq 0 -a $u -eq 0'
+bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test --features serde > "$G/test-serde.log" 2>&1; rc=$?; grep -E "test result|FAILED|error|skipping|ignored|Running" "$G/test-serde.log" | tail -40; grep -E "\.\.\. ignored" "$G/test-serde.log" | grep -vE "axum::AuthPrincipal \(line 49\)|composition \(line 22\)|check_batch \(line 720\)|src/lib.rs - axum \(line 137\)" > "$G/ignored-unexpected-serde.txt"; u=$(wc -l < "$G/ignored-unexpected-serde.txt"); echo "test-serde.log exit=$rc; newly ignored=$u"; test $rc -eq 0 -a $u -eq 0'
+bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test --features crypto > "$G/test-crypto.log" 2>&1; rc=$?; grep -E "test result|FAILED|error|skipping|ignored|Running" "$G/test-crypto.log" | tail -40; grep -E "\.\.\. ignored" "$G/test-crypto.log" | grep -vE "axum::AuthPrincipal \(line 49\)|composition \(line 22\)|check_batch \(line 720\)|src/lib.rs - axum \(line 137\)" > "$G/ignored-unexpected-crypto.txt"; u=$(wc -l < "$G/ignored-unexpected-crypto.txt"); echo "test-crypto.log exit=$rc; newly ignored=$u"; test $rc -eq 0 -a $u -eq 0'
+bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test --features crypto,policy > "$G/test-crypto-policy.log" 2>&1; rc=$?; grep -E "test result|FAILED|error|skipping|ignored|Running" "$G/test-crypto-policy.log" | tail -40; grep -E "\.\.\. ignored" "$G/test-crypto-policy.log" | grep -vE "axum::AuthPrincipal \(line 49\)|composition \(line 22\)|check_batch \(line 720\)|src/lib.rs - axum \(line 137\)" > "$G/ignored-unexpected-crypto-policy.txt"; u=$(wc -l < "$G/ignored-unexpected-crypto-policy.txt"); echo "test-crypto-policy.log exit=$rc; newly ignored=$u"; test $rc -eq 0 -a $u -eq 0'
+bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test --all-features > "$G/test-all.log" 2>&1; rc=$?; grep -E "test result|FAILED|error|skipping|ignored|Running" "$G/test-all.log" | tail -40; grep -E "\.\.\. ignored" "$G/test-all.log" | grep -vE "axum::AuthPrincipal \(line 49\)|composition \(line 22\)|check_batch \(line 720\)|src/lib.rs - axum \(line 137\)" > "$G/ignored-unexpected-all.txt"; u=$(wc -l < "$G/ignored-unexpected-all.txt"); echo "test-all.log exit=$rc; newly ignored=$u"; test $rc -eq 0 -a $u -eq 0'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo clippy --all-targets -- -D warnings > "$G/clippy.log" 2>&1; rc=$?; tail -5 "$G/clippy.log"; echo "clippy.log exit=$rc"; exit $rc'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo clippy --all-targets --all-features -- -D warnings > "$G/clippy-all.log" 2>&1; rc=$?; tail -5 "$G/clippy-all.log"; echo "clippy-all.log exit=$rc"; exit $rc'
-bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo doc --no-deps > "$G/doc.log" 2>&1; rc=$?; echo "doc.log exit=$rc"; echo "diagnostics naming src/audit.rs: $(grep -c "src/audit.rs" "$G/doc.log")"; grep -c "^warning: unresolved link\|^warning: this URL\|^warning: redundant" "$G/doc.log" | sed "s/^/all rustdoc warnings (pre-existing ones included): /"; test $rc -eq 0 -a "$(grep -c "src/audit.rs" "$G/doc.log")" -eq 0'
+bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; warns() { grep -E "^warning: " "$1" | grep -vE "generated [0-9]+ warnings?" | sort; }; cargo doc --no-deps > "$G/doc.log" 2>&1; rc=$?; B=$(mktemp -d); git archive 7f9a0fc | tar -x -C "$B"; (cd "$B" && cargo doc --no-deps > doc.log 2>&1); warns "$B/doc.log" > "$G/warns-baseline.txt"; warns "$G/doc.log" > "$G/warns.txt"; rm -rf "$B"; echo "doc.log exit=$rc; rustdoc warnings: $(wc -l < "$G/warns.txt"), at 7f9a0fc: $(wc -l < "$G/warns-baseline.txt")"; diff "$G/warns-baseline.txt" "$G/warns.txt"; d=$?; echo "warnings diff exit=$d (0 = same multiset as 7f9a0fc)"; test $rc -eq 0 -a $d -eq 0'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps > "$G/doc-all.log" 2>&1; rc=$?; tail -5 "$G/doc-all.log"; echo "doc-all.log exit=$rc"; exit $rc'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo check --target wasm32-unknown-unknown --no-default-features > "$G/wasm-nodefault.log" 2>&1; rc=$?; tail -5 "$G/wasm-nodefault.log"; echo "wasm-nodefault.log exit=$rc"; exit $rc'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo check --target wasm32-unknown-unknown --features wasm > "$G/wasm-feature.log" 2>&1; rc=$?; tail -5 "$G/wasm-feature.log"; echo "wasm-feature.log exit=$rc"; exit $rc'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; mdbook build > "$G/mdbook.log" 2>&1; rc=$?; tail -5 "$G/mdbook.log"; echo "mdbook.log exit=$rc"; exit $rc'
+bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo test --doc --no-default-features > "$G/doc-test-nodefault.log" 2>&1; rc=$?; grep -E "^test result|\.\.\. (FAILED|ignored)" "$G/doc-test-nodefault.log"; summary=$(grep -E "^test result" "$G/doc-test-nodefault.log" | sed -E "s/; finished in [0-9.]+s$//"); known=$(grep -cE "^test src/audit.rs - audit \(line [0-9]+\) \.\.\. FAILED$" "$G/doc-test-nodefault.log"); other=$(grep -E "\.\.\. FAILED$" "$G/doc-test-nodefault.log" | grep -vcE "^test src/audit.rs - audit \(line [0-9]+\) \.\.\. FAILED$"); echo "doc-test-nodefault.log exit=$rc (red at 7f9a0fc as well); pre-existing failure=$known; any other failure=$other"; test "$summary" = "test result: FAILED. 22 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out" -a $known -eq 1 -a $other -eq 0'
+bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; warns() { grep -E "^warning: " "$1" | grep -vE "generated [0-9]+ warnings?" | sort; }; cargo doc --no-default-features --no-deps > "$G/doc-nodefault.log" 2>&1; rc=$?; B=$(mktemp -d); git archive 7f9a0fc | tar -x -C "$B"; (cd "$B" && cargo doc --no-default-features --no-deps > doc.log 2>&1); warns "$B/doc.log" > "$G/warns-baseline-nodefault.txt"; warns "$G/doc-nodefault.log" > "$G/warns-nodefault.txt"; rm -rf "$B"; echo "doc-nodefault.log exit=$rc; rustdoc warnings: $(wc -l < "$G/warns-nodefault.txt"), at 7f9a0fc: $(wc -l < "$G/warns-baseline-nodefault.txt")"; diff "$G/warns-baseline-nodefault.txt" "$G/warns-nodefault.txt"; d=$?; echo "warnings diff exit=$d (0 = same multiset as 7f9a0fc)"; test $rc -eq 0 -a $d -eq 0'
+bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo check --no-default-features --features crypto > "$G/check-nodefault-crypto.log" 2>&1; rc=$?; tail -5 "$G/check-nodefault-crypto.log"; echo "check-nodefault-crypto.log exit=$rc"; exit $rc'
 ```
 
 Green is each producer's own exit status, echoed on the last line — never an
-empty or filtered display. One gate is deliberately not `-D warnings`:
-`cargo doc --no-deps` under default features is red at `7f9a0fc` for
-pre-existing reasons (about twenty unresolved links in `src/lib.rs` to
-feature-gated modules, and one in `src/crdt.rs:248`), all outside this unit's
-file bounds — so that gate requires exit status 0 and **zero diagnostics
-naming `src/audit.rs`**, and prints the total warning count for comparison.
-The all-features rustdoc gate *is* `-D warnings`: it is green at `7f9a0fc` and
-must stay green. A green total is reconciled with what ran: the
-`token_lifecycle_audit` target is built and run in every configuration — cargo
-does not skip it — and must report **13** tests passed under `--features
-crypto`, **17** under `--features crypto,policy` and `--all-features`, and
-`running 0 tests` under default features (its inner
-`#![cfg(all(feature = "crypto", feature = "std"))]`). No test may be reported
-`ignored` that the plan does not list as ignored.
+empty or filtered display.
+
+Reconciliation:
+
+- **Ignored tests.** Exactly the four revision-1-baseline doctests of premise
+  15 may report `ignored` (one of them under default features). Every test
+  gate fails on any other `ignored` line; the allow-list is matched by
+  substring because line numbers in `src/crypto.rs` and `src/crdt.rs` move.
+- **Rustdoc.** Under default features `cargo doc --no-deps` is red at
+  `7f9a0fc` for pre-existing reasons (premise 16), all outside this unit's
+  edits. That gate therefore builds `7f9a0fc` beside the working tree and
+  requires the **same multiset of rustdoc warnings** — message text, which
+  does not depend on line numbers. A new broken link anywhere, in a file this
+  unit edits or not, changes the multiset and fails the gate. The
+  `--no-default-features` gate does the same against its own 22. The
+  all-features rustdoc gate *is* `-D warnings`: green at `7f9a0fc`, and it
+  must stay green.
+- **`std`-off doctests.** `cargo test --doc --no-default-features` is red at
+  `7f9a0fc` (premise 17). The gate requires one exact shape — 22 passed (the
+  16 at `7f9a0fc` plus the six this unit adds that need no `std`: the five
+  `BoundedText` examples and `TokenEvent::timestamp`), the one known failure,
+  1 ignored — and fails on any other failing doctest, on a doctest that stops
+  passing, or on one more ignored.
+- **What ran.** The `token_lifecycle_audit` target is built and run in every
+  configuration and must report **20** tests passed under `--features crypto`,
+  **25** under `--features crypto,policy` and `--all-features`, and
+  `running 0 tests` under default features and `--features serde` (its inner
+  `#![cfg(all(feature = "crypto", feature = "std"))]`). The unit test
+  `a_clock_failure_is_refused_and_reported_once` runs in the lib target of
+  every configuration with `crypto`.
 
 Expected counts against the `7f9a0fc` baseline, as a cross-check only (the
-gate is the exit status). All five doc tests run whenever `std` is on and the
-item is compiled, so each configuration gains its integration tests plus five:
+gate is the exit status):
 
 | Configuration | `7f9a0fc` | With this unit | Gain |
 |---|---:|---:|---|
-| default | 160 | **163** | +3 doc |
-| `--features crypto` | 231 | **249** | +13 integration, +5 doc |
-| `--features crypto,policy` | 263 | **285** | +17 integration, +5 doc |
-| `--all-features` | 338 | **360** | +17 integration, +5 doc |
+| default | 160 | **170** | +10 doc |
+| `--features serde` | 169 | **179** | +10 doc |
+| `--features crypto` | 231 | **264** | +20 integration, +1 unit, +12 doc |
+| `--features crypto,policy` | 263 | **301** | +25 integration, +1 unit, +12 doc |
+| `--all-features` | 338 | **376** | +25 integration, +1 unit, +12 doc |
 
 Finish with: files touched, each gate's exit line and count, and any
 ambiguity resolved and how.
@@ -1667,6 +2537,119 @@ ambiguity resolved and how.
   thread-local default sink.
 - tsukoshi parity (A6), wire or signature changes, any `SchubertError`
   variant.
+- The copy of a partition that `validate_grant_partition` itself clones into
+  `InvalidGrantPartition` (`src/crypto.rs`, A3's unit). This unit stops the
+  *event* from amplifying it; the error's own copy is unchanged.
 - The pre-existing dead `#[cfg(not(feature = "std"))] fn record` inside the
   `#[cfg(feature = "std")] impl AuditSink for InMemoryAudit` block
   (`src/audit.rs`): never compiled; left as it is.
+- The pre-existing `std`-off failures of premise 17 and the 20 unresolved
+  links of premise 16.
+
+## Revision 2 notes
+
+Round 1 found twelve defects in revision 1. Each was reproduced on the
+revision-1 tree before being adopted; the "Pinned by" column is what would
+now fail if the fix were removed.
+
+| # | Round-1 finding | Reproduced as | Change | Pinned by |
+|---|---|---|---|---|
+| 1 P1 | The ignored-test gate was unsatisfiable: four doctests are `ignored` at baseline and the contract listed none | 4 `ignored` lines in the baseline `--all-features` log | Premise 15; every test gate allows exactly those four and fails on any other | test gates |
+| 2 P1 | A clock failure in `verify` returned `Err` with no event | clock reading made pre-epoch: `Err`, 0 events | Premise 5 corrected; `verify` routes through a private clock seam that reports the failure (C2.8); unit test U1 | U1 |
+| 3 P1 | Bounding was delegated to sinks, after the library had already copied a 65,536-byte principal and an 813-byte error text into the event | event fields measured at 65,536 and 813 bytes | `BoundedText` (C1.4): unvalidated text is cut to 256 bytes before an event exists, with the original length kept; error text is rendered through a budgeted writer, never built whole | T5, T18, T19, T20, T25, `BoundedText` doc tests |
+| 4 P2 | Not additive: `record` on `InMemoryAudit` became ambiguous (E0034), and the three audited types lost `UnwindSafe`/`RefUnwindSafe` (E0277) | both compile errors reproduced | method renamed `record_token`; the trait requires the two unwind traits | T24 (fails to compile otherwise) |
+| 5 P2 | Denial coverage incomplete: five mutants survived 17/17 | S1–S5 survive on the revision-1 tree | T3 has six inputs; T5 has nine cases asked about at 250 with timestamps asserted | T3, T5 |
+| 6 P2 | Binding guarantees untested: four more mutants survived, and K3 was called equivalent without qualification | S6–S9 survive; K3's harness entry left a dangling `#[cfg]` | T21, T22, T23 added; "not built" and the two ordering claims are stated as source-pinned, not tested; K3 classified as an ordering mutant no public observation distinguishes | T21, T22, T23; verbatim text |
+| 7 P2 | A new doctest failed without `std`, and two ungated links to `TokenAuditSink` broke | 2 failed vs 1; links at `audit.rs:20`, `:186` | `timestamp` example builds an event directly; ungated docs use plain code | gates 14, 15 |
+| 8 P2 | The rustdoc gate only looked at `src/audit.rs`; a planted broken link in `src/crdt.rs` passed it | 21 warnings, gate green | gate 9 compares the whole warning multiset with a build of `7f9a0fc` | gate 9 |
+| 9 P2 | Verbatim code contradicted the constraints: two new `.lock().unwrap()`, two catch-all arms, no method-level example or `# Errors` | read | no new `unwrap`; `denial_of` lists 25 variants; policy path matches no error; `record_token` has both sections | constraints; T24 |
+| 10 P2 | Operational guarantees overstated: `now_millis` returns 0 without a reading; `revoke_grant` is not idempotent in the version vector; discarding `Err` does not stop latency or panics | read (`src/principal.rs:172`, `crdt.rs` `revoke_grant`) | docs, ADR and book state all three | docs |
+| 11 P3 | Doctest said "At it" but verified at 250 past expiry 100; book wording vague | read | wording | — |
+| 12 P3 | Prose said every configuration gains five doc tests; default gains three | read | counts table | — |
+
+Premises 1 and 2 also had imprecise line ranges (`68–75`, `321–333`), now
+corrected.
+
+## Appendix — mutation inventory
+
+Author-side evidence, run against the tests above on a scratch copy of the
+applied contract. A mutant counts only if it applied (its anchor matched exactly
+once) and the library compiled. **Killed** means at least one named test
+failed; **build** means a test target stopped compiling because a test
+asserts the removed property; **pinned** means no public observation can tell
+the mutant from the contract — the guarantee is a property of the verbatim
+text, listed under *Tests* as untested.
+
+Three rules the harness holds itself to, each learned the hard way while
+writing it:
+
+- A mutant is never scored unless the log shows a test target actually ran.
+  "No failures" with nothing executed is a broken measurement, not a survivor.
+- A mutant whose *library* does not compile is a harness defect. One that
+  cannot be written at all is the compiler enforcing the contract: deleting
+  the `GrantExpired` arm of `denial_of` is a non-exhaustive-match error, so
+  P2 folds that variant into the `Invalid` chain instead.
+- `cargo test` stops at the first failing target. A kill in the lib's unit
+  tests (U1) means the integration target never ran; that is still a kill.
+
+Author-side result on revision 2: **56 mutants — 49 killed by tests, 2 killed
+at build, 5 survive, all five pinned** (E11, S2, S3, S6, S7).
+
+| ID | Change | Expected | Killed by |
+|---|---|---|---|
+| E1 | emitter builds the event but never offers it | killed | every event test, U1 included |
+| E2 | emitter lets a sink `Err` out | killed | T16 |
+| E3 | emitter stamps every event `0` | killed | T1, T4, T9, T13, T14, T15 |
+| E4 | `InMemoryAudit::token_events` returns newest first | killed | T13, T15, T17 |
+| E5 | a cloned hook drops the sink | killed | T17 |
+| E6 | `timestamp()` misreports `GrantDenied` | killed | T4, T15 |
+| E7 | `GrantIssued` not offered | killed | T1 |
+| E8 | `GrantIssued` reports `expires_at: None` | killed | T1, T2 |
+| E9 | `GrantIssued` offered at function entry | killed | T3 |
+| E10 | `GrantIssued` offered after wire limits, before partitions | killed | T3 |
+| E11 | `GrantIssued` offered after validation, before signing | **pinned** | — (C2.5 text) |
+| E12 | `GrantDenied` not offered | killed | T4 |
+| E13 | denial offered only when expired | killed | T5 |
+| E14 | denial offered only when invalid | killed | T4, T6, T15 |
+| E15 | wire-limit denials omitted | killed | T5 |
+| E16 | oversized-partition denials omitted | killed | T5 |
+| E17 | invalid-signature-length denials omitted | killed | T5 |
+| E18 | clock-failure denial not offered | killed | U1 |
+| E19 | `PolicyDenied` not offered | killed | T9, T10, T11, T25 |
+| E20 | `GrantRevoked` not offered | killed | T13 |
+| E21 | a repeated revoke not reported | killed | T13 |
+| E22 | a `false` check not reported | killed | T14, T22 |
+| E23 | single-capability issuance reported | killed | T21 |
+| E24 | `merge` reports tombstones | killed | T22 |
+| P1 | `Expired` swaps its two instants | killed | T4 |
+| P2 | every denial reported `Invalid` (`GrantExpired` folded into the other arm) | killed | T4, T15, T19 |
+| P3 | every denial reported `Expired` | killed | T5, U1 |
+| P4 | invalid grant reported `Expired` once its claimed expiry has passed | killed | T5 |
+| P5 | invalid-denial timestamps zeroed | killed | T5, T8 |
+| P6 | a passing grant is reported too | killed | T7 |
+| P7 | `PolicyDenied` names no capability | killed | T9, T10, T25 |
+| P8 | `PolicyDenied` names the first requested capability | killed | T9 |
+| P9 | a successful policy issuance is also reported refused | killed | T12 |
+| P10 | `RevocationChecked` inverts its answer | killed | T14 |
+| P11 | `GrantDenied` carries the wrong nonce | killed | T4, T5, U1 |
+| B1 | claimed principal never cut | killed | T5, T18 |
+| B2 | authentic principal cut | killed | T4, T19 |
+| B3 | error text rendered whole | killed | T5, T20 |
+| B4 | policy text never cut | killed | T25 |
+| B14 | `whole` reports `original_bytes` as 0 | killed | `BoundedText` doc tests |
+| B15 | `head_of` ignores the bound | killed | `BoundedText` doc tests, T18 |
+| B5 | the cut keeps one byte too many (bound 257) | killed | `BoundedText` doc test, T18 (literal 256 and the 255-boundary case) |
+| B6 | the cut keeps one byte too few (bound 255) | killed | `BoundedText` doc test, T20, T25 (literals) |
+| B7 | the cut ignores character boundaries | killed | `head_of` doc test, T18 |
+| B8 | `original_bytes` reports the kept length | killed | `BoundedText` doc tests, T18–T20 |
+| B9 | `is_truncated` always false | killed | `BoundedText` doc tests, T18, T20, T25 |
+| B10 | `head_of_rendered` renders nothing | killed | T5, U1 |
+| B11 | `head_of_rendered` counts the kept bytes as the original | killed | T20 |
+| B12 | an empty refusal name reported as `Some("")` | killed | T11 |
+| S1 | `GrantRevoked` offered before the tombstone is inserted | killed | T23 |
+| S2 | every event built eagerly, sink or not | **pinned** | — (C1.4 text) |
+| S3 | `verify` bypasses the clock seam | **pinned** | — (C2.8 text; `dead_code` under `-D warnings`) |
+| S4 | sink method named `record`, in the library and the test sinks alike | **build** | T24 (E0034: `audit.record(…)` is ambiguous) |
+| S5 | unwind bounds dropped from the trait | **build** | T24 (E0277) |
+| S6 | `denial_of` collapses to a catch-all | **pinned** | — (C2.10 text) |
+| S7 | `InMemoryAudit::record_token` unwraps its lock | **pinned** | — (C1.4 text) |
