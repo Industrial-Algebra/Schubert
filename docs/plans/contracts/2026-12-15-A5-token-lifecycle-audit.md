@@ -4,14 +4,15 @@
 **Branch:** `feature/A5-token-lifecycle-audit` (off `develop` @ `7f9a0fc`)
 **Sprint item:** Workstream A, item A5 (`docs/plans/2026-09-14-v0.6.0-sprint-plan.md`)
 **Record:** ADR-0004 (`docs/adr/0004-token-lifecycle-audit.md`, written by this unit)
-**Revision:** 5. Revision 2 followed contract review round 1 (gpt-6.3-astra,
-thinking high: `NEEDS-REVISION — 3 P1 / 7 P2 / 2 P3`); revision 3 the
-convergence round 2 (`2 P1 / 7 P2 / 4 P3`); revision 4 round 3
-(`2 P1 / 5 P2 / 2 P3`); revision 5 round 4 (`2 P1 / 2 P2 / 2 P3`). Every
-finding of all four rounds was reproduced on the tree under review before it
-was adopted; none was rejected. What changed and why:
+**Revision:** 6. Revision 2 followed contract review round 1 (gpt-6.3-astra,
+thinking high: `NEEDS-REVISION — 3 P1 / 7 P2 / 2 P3`); revision 3 round 2
+(`2 P1 / 7 P2 / 4 P3`); revision 4 round 3 (`2 P1 / 5 P2 / 2 P3`); revision 5
+round 4 (`2 P1 / 2 P2 / 2 P3`); revision 6 round 5 (`2 P1 / 2 P2 / 3 P3`).
+Every finding of all five rounds was reproduced on the tree under review
+before it was adopted; none was rejected. What changed and why:
 [Revision 2 notes](#revision-2-notes), [Revision 3 notes](#revision-3-notes),
-[Revision 4 notes](#revision-4-notes), [Revision 5 notes](#revision-5-notes).
+[Revision 4 notes](#revision-4-notes), [Revision 5 notes](#revision-5-notes),
+[Revision 6 notes](#revision-6-notes).
 
 ## Unit / Depends on / Followed by
 
@@ -154,7 +155,7 @@ use crate::principal::now_millis;
 use std::sync::Arc;
 ```
 
-**C1.3** `InMemoryAudit` — replace the struct definition with:
+**C1.3** `InMemoryAudit` — replace the struct definition with (the blank line that follows it at `7f9a0fc` stays):
 
 ```rust
 #[derive(Debug, Default)]
@@ -649,12 +650,17 @@ mod token_audit_tests {
     #[test]
     fn a_poisoned_lock_still_yields_what_was_recorded() {
         let audit = InMemoryAudit::new();
-        audit
-            .record_token(&TokenEvent::GrantRevoked {
-                nonce: [7u8; 16],
-                timestamp: 0,
-            })
-            .expect("recorded");
+        for nonce in [7u8, 9u8, 11u8] {
+            audit
+                .record_token(&TokenEvent::GrantRevoked {
+                    nonce: [nonce; 16],
+                    timestamp: u64::from(nonce),
+                })
+                .expect("recorded");
+        }
+        let before = audit.token_events();
+        assert_eq!(before.len(), 3);
+        assert!(before.windows(2).all(|pair| pair[0] != pair[1]));
 
         // Poison the lock: panic while holding it.
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -664,20 +670,52 @@ mod token_audit_tests {
         assert!(caught.is_err());
         assert!(audit.token_events.lock().is_err(), "the lock is poisoned");
 
-        let events = audit.token_events();
-        assert!(matches!(
-            &events[..],
-            [TokenEvent::GrantRevoked { nonce, timestamp: 0 }] if *nonce == [7u8; 16]
-        ));
+        // Everything recorded before the poison is still there, in order.
+        assert_eq!(audit.token_events(), before);
 
-        // A write after the poison is fail-open: it succeeds and adds nothing.
+        // A write after the poison is fail-open: it succeeds and changes nothing.
         audit
             .record_token(&TokenEvent::GrantRevoked {
-                nonce: [8u8; 16],
-                timestamp: 0,
+                nonce: [13u8; 16],
+                timestamp: 13,
             })
             .expect("a poisoned lock does not fail the caller");
-        assert_eq!(audit.token_events(), events);
+        assert_eq!(audit.token_events(), before);
+    }
+}
+
+#[cfg(test)]
+mod bounded_text_tests {
+    use super::BoundedText;
+    use core::fmt;
+
+    /// The doc example on `head_of_rendered` states the property with a
+    /// `Display` that hands its text over in three pieces. This test holds the
+    /// implementation to it, so that correctness does not depend on the shape
+    /// of an example: `format_args!` merges a trailing literal into the piece
+    /// before it, and an input folded that way cannot tell a splice from a
+    /// prefix.
+    #[test]
+    fn nothing_after_a_cut_piece_is_kept_whatever_would_still_fit() {
+        struct Pieces<'a>(&'a [&'a str]);
+        impl fmt::Display for Pieces<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                for piece in self.0 {
+                    f.write_str(piece)?;
+                }
+                Ok(())
+            }
+        }
+
+        let long = "a".repeat(255);
+        let cut = BoundedText::head_of_rendered(&Pieces(&[&long, "é", "z"]));
+        assert_eq!(cut.text, long);
+        assert_eq!(cut.original_bytes, 258);
+
+        // A longer tail after the cut changes nothing.
+        let cut = BoundedText::head_of_rendered(&Pieces(&[&long, "é", "zz"]));
+        assert_eq!(cut.text, long);
+        assert_eq!(cut.original_bytes, 259);
     }
 }
 ````
@@ -693,9 +731,8 @@ Notes on C1:
   every hook site builds its payload inside that closure (C2.5, C2.9, C2.12,
   C3.4, C3.5). That nothing is built without a sink is a property of this
   verbatim text. No value the API returns and no event it records can show
-  the difference; only instrumentation (a counting allocator, a wrapped clock)
-  can, and this contract neither provides nor promises that. No test claims
-  it.
+  *that* difference; only a counting allocator can, and this contract neither
+  provides nor promises one. No test claims it.
 - The two new `InMemoryAudit` methods take the lock without `unwrap`: a
   poisoned lock drops the event being recorded without failing the caller,
   and still yields everything recorded before it (unit test U2, both halves).
@@ -703,6 +740,10 @@ Notes on C1:
 - `head_of_rendered`'s doc example defines a `Display` that writes three
   separate pieces. `format_args!` would not do: it merges a trailing literal
   argument into one piece, which hides the case the example exists for.
+- Unit test U3 carries the same three-piece input, in `mod bounded_text_tests`,
+  which needs neither `std` nor any feature. Round 5 showed why an example
+  alone will not do: with the splice mutant B16 applied and the example's
+  input folded into one `format_args!`, every gate was green.
 
 ### C2 — `src/crypto.rs`
 
@@ -2548,7 +2589,8 @@ contract's test.
 | T25 | `a_policy_denial_carries_at_most_the_bound_of_what_was_requested` | policy | a request naming a 300-byte principal and a 300-byte capability id: result is `Err(GrantDeniedByPolicy { .. })` with both strings 300 bytes; one event; `PolicyDenied` with `principal.text.len() == 256` (a literal), `principal.original_bytes == 300`, truncated; `capability` likewise `Some(…)` with a literal `256`; `before <= timestamp <= after`; `timestamp()` equals the field |
 | U1 | `a_clock_failure_is_refused_and_reported_once` (in `src/crypto.rs`) | crypto | a clock reading taken before the epoch is `Err`; `verify_with_clock(grant, Err(..))` is `Err(CryptoVerificationFailed(text))` with `text` starting `clock error:`; one event; `GrantDenied` with `principal == head_of("alice")`, `nonce == grant.nonce`, `reason == Invalid` starting `crypto verification failed: clock error:` and not truncated |
 
-| U2 | `a_poisoned_lock_still_yields_what_was_recorded` (in `src/audit.rs`) | — | after recording one event and panicking while holding the lock: the lock is poisoned; `token_events()` still returns exactly that event; a further `record_token` is `Ok(())`, and what is read back afterwards is exactly what was read before it |
+| U2 | `a_poisoned_lock_still_yields_what_was_recorded` (in `src/audit.rs`) | — | after recording three distinct events and panicking while holding the lock: the lock is poisoned; `token_events()` returns exactly those three, in order; a further `record_token` is `Ok(())`, and what is read back afterwards is exactly what was read before it |
+| U3 | `nothing_after_a_cut_piece_is_kept_whatever_would_still_fit` (in `src/audit.rs`) | — | the three-piece `Display` of the `head_of_rendered` example, as an ordinary test that needs no `std`: a cut piece leaves nothing after it, and a longer tail after the cut still adds nothing |
 | T26 | `a_policy_denial_for_an_empty_capability_name_still_names_it` | policy | an empty `CapabilityId` deserialized from JSON (`as_str() == ""`) is requested for `alice`: result is `Err(GrantDeniedByPolicy { principal: "alice", capability: "" })`; one event; `PolicyDenied` with `principal == whole("alice")` and `capability == Some({ text: "", original_bytes: 0 })` |
 
 In the table, `whole(..)` and `head(..)` are `BoundedText::whole` and the
@@ -2630,15 +2672,15 @@ bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$
 bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$G"; N=test-all; cargo test --all-features > "$G/$N.log" 2>&1; rc=$?; grep -a -E "test result|FAILED|error|skipping|ignored|Running" "$G/$N.log" | tail -40; grep -a -E "\.\.\. ignored" "$G/$N.log" > "$G/ignored.txt"; grep -a -v -x -F -e "test src/axum.rs - axum::AuthPrincipal (line 49) ... ignored" -e "test src/composition.rs - composition (line 22) ... ignored" -e "test src/controller.rs - controller::AccessController::check_batch (line 720) ... ignored" -e "test src/lib.rs - axum (line 137) ... ignored" "$G/ignored.txt" > "$G/ignored-unexpected.txt"; i=$(wc -l < "$G/ignored.txt"); u=$(wc -l < "$G/ignored-unexpected.txt"); a=$(awk "/Running tests\/token_lifecycle_audit.rs/{f=1;next} f&&/^test result/{print; exit}" "$G/$N.log"); case "$a" in "test result: ok. 26 passed; 0 failed; 0 ignored;"*) t=ok;; *) t=BAD;; esac; echo "$N.log exit=$rc; ignored=$i (baseline 4), unexpected=$u; audit target: $t (${a:-no result line})"; test $rc -eq 0 -a $u -eq 0 -a $i -eq 4 -a "$t" = ok'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo clippy --all-targets -- -D warnings > "$G/clippy.log" 2>&1; rc=$?; tail -5 "$G/clippy.log"; echo "clippy.log exit=$rc"; exit $rc'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo clippy --all-targets --all-features -- -D warnings > "$G/clippy-all.log" 2>&1; rc=$?; tail -5 "$G/clippy-all.log"; echo "clippy-all.log exit=$rc"; exit $rc'
-bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$G"; norm() { sed -n "/^warning: /,\$p" "$1" | sed -e "/generated [0-9][0-9]* warnings\?\$/,\$d" -e "s/^\( *--> [^:]*\):[0-9]*:[0-9]*\$/\1/" -e "s/^ *[0-9][0-9]* |/ |/" -e "/^ *| *[\^ ]*\$/d"; }; count() { grep -a -c "^warning: " "$1"; }; cargo doc --no-deps > "$G/doc.log" 2>&1; rc=$?; B=$(mktemp -d); git archive 7f9a0fc | tar -x -C "$B"; (cd "$B" && cargo doc --no-deps > doc.log 2>&1); rb=$?; norm "$B/doc.log" > "$G/warns-baseline.txt"; norm "$G/doc.log" > "$G/warns.txt"; cb=$(count "$B/doc.log"); ct=$(count "$G/doc.log"); rm -rf "$B"; diff "$G/warns-baseline.txt" "$G/warns.txt"; d=$?; nb=$(wc -c < "$G/warns-baseline.txt"); echo "doc.log exit=$rc; rustdoc warnings: $((ct-1)), at 7f9a0fc: $((cb-1)); normalized baseline: $nb bytes; diagnostics diff exit=$d"; test $rc -eq 0 -a $rb -eq 0 -a $d -eq 0 -a $nb -gt 0 -a $((cb-1)) -eq 20 -a $((ct-1)) -eq 20'
+bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$G"; norm() { sed -n "/^warning: /,\$p" "$1" | sed -e "/generated [0-9][0-9]* warnings\?\$/,\$d" -e "s/^\( *--> [^:]*\):[0-9]*:[0-9]*\$/\1/" -e "/^ *[0-9][0-9]* |/{s/^ *[0-9][0-9]* |/ |/;b}" -e "/^ *| *[\^ ]*\$/d" -e "/^ *[\^][\^ ]*\$/d"; }; count() { grep -a -c "^warning: " "$1"; }; cargo doc --no-deps > "$G/doc.log" 2>&1; rc=$?; B=$(mktemp -d); git archive 7f9a0fc | tar -x -C "$B"; (cd "$B" && cargo doc --no-deps > doc.log 2>&1); rb=$?; norm "$B/doc.log" > "$G/warns-baseline.txt"; norm "$G/doc.log" > "$G/warns.txt"; cb=$(count "$B/doc.log"); ct=$(count "$G/doc.log"); rm -rf "$B"; diff "$G/warns-baseline.txt" "$G/warns.txt"; d=$?; nb=$(wc -c < "$G/warns-baseline.txt"); echo "doc.log exit=$rc; rustdoc warnings: $((ct-1)), at 7f9a0fc: $((cb-1)); normalized baseline: $nb bytes; diagnostics diff exit=$d"; test $rc -eq 0 -a $rb -eq 0 -a $d -eq 0 -a $nb -gt 0 -a $((cb-1)) -eq 20 -a $((ct-1)) -eq 20'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps > "$G/doc-all.log" 2>&1; rc=$?; tail -5 "$G/doc-all.log"; echo "doc-all.log exit=$rc"; exit $rc'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo check --target wasm32-unknown-unknown --no-default-features > "$G/wasm-nodefault.log" 2>&1; rc=$?; tail -5 "$G/wasm-nodefault.log"; echo "wasm-nodefault.log exit=$rc"; exit $rc'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo check --target wasm32-unknown-unknown --features wasm > "$G/wasm-feature.log" 2>&1; rc=$?; tail -5 "$G/wasm-feature.log"; echo "wasm-feature.log exit=$rc"; exit $rc'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; mdbook build > "$G/mdbook.log" 2>&1; rc=$?; tail -5 "$G/mdbook.log"; echo "mdbook.log exit=$rc"; exit $rc'
-bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$G"; L="$G/doc-test-nodefault.log"; cargo test --doc --no-default-features > "$L" 2>&1; rc=$?; grep -a -E "^test result|\.\.\. (FAILED|ignored)" "$L"; summary=$(grep -a -E "^test result" "$L" | sed -E "s/; finished in [0-9.]+s$//"); known=$(grep -a -c -E "^test src/audit\.rs - audit \(line [0-9]+\) \.\.\. FAILED$" "$L"); kept=$(grep -a -c -F -x "test src/composition.rs - composition (line 22) ... ignored" "$L"); promised=0; for t in audit::BoundedText audit::BoundedText::whole audit::BoundedText::head_of audit::BoundedText::head_of_rendered audit::BoundedText::is_truncated audit::TokenEvent::timestamp; do grep -a -q -E "^test src/audit\.rs - $t \(line [0-9]+\) \.\.\. ok$" "$L" && promised=$((promised+1)); done; bodies=0; for s in "/// assert!(cut.is_truncated());" "    /// assert!(!long.is_truncated());" "    /// assert_eq!(cut.original_bytes, 307);" "    /// assert_eq!(cut.original_bytes, 258);" "    /// assert!(BoundedText::head_of(&\"p\".repeat(300)).is_truncated());" "    /// assert_eq!(event.timestamp(), 1_700_000_000_000);"; do grep -a -q -F -x -- "$s" src/audit.rs && bodies=$((bodies+1)); done; echo "doc-test-nodefault.log exit=$rc; summary: $summary; known failure=$known (the module example, red at 7f9a0fc as well); baseline ignored=$kept; promised examples passing=$promised/6, their closing assertions present=$bodies/6"; test $rc -eq 101 -a "$summary" = "test result: FAILED. 22 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out" -a $known -eq 1 -a $kept -eq 1 -a $promised -eq 6 -a $bodies -eq 6'
-bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$G"; norm() { sed -n "/^warning: /,\$p" "$1" | sed -e "/generated [0-9][0-9]* warnings\?\$/,\$d" -e "s/^\( *--> [^:]*\):[0-9]*:[0-9]*\$/\1/" -e "s/^ *[0-9][0-9]* |/ |/" -e "/^ *| *[\^ ]*\$/d"; }; count() { grep -a -c "^warning: " "$1"; }; cargo doc --no-default-features --no-deps > "$G/doc-nodefault.log" 2>&1; rc=$?; B=$(mktemp -d); git archive 7f9a0fc | tar -x -C "$B"; (cd "$B" && cargo doc --no-default-features --no-deps > doc.log 2>&1); rb=$?; norm "$B/doc.log" > "$G/warns-baseline-nodefault.txt"; norm "$G/doc-nodefault.log" > "$G/warns-nodefault.txt"; cb=$(count "$B/doc.log"); ct=$(count "$G/doc-nodefault.log"); rm -rf "$B"; diff "$G/warns-baseline-nodefault.txt" "$G/warns-nodefault.txt"; d=$?; nb=$(wc -c < "$G/warns-baseline-nodefault.txt"); echo "doc-nodefault.log exit=$rc; rustdoc warnings: $((ct-1)), at 7f9a0fc: $((cb-1)); normalized baseline: $nb bytes; diagnostics diff exit=$d"; test $rc -eq 0 -a $rb -eq 0 -a $d -eq 0 -a $nb -gt 0 -a $((cb-1)) -eq 22 -a $((ct-1)) -eq 22'
+bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$G"; blk() { awk -v pat="$1" "BEGIN{n=split(pat, L, \"\\n\")} {w[NR]=\$0} END{for(i=1;i+n<=NR;i++){ok=1; for(j=0;j<n;j++) if(w[i+j]!=L[j+1]){ok=0;break} if(ok) exit 0} exit 1}" src/audit.rs; }; L="$G/doc-test-nodefault.log"; cargo test --doc --no-default-features > "$L" 2>&1; rc=$?; grep -a -E "^test result|\.\.\. (FAILED|ignored)" "$L"; summary=$(grep -a -E "^test result" "$L" | sed -E "s/; finished in [0-9.]+s$//"); known=$(grep -a -c -F -x -- "error[E0432]: unresolved import \`schubert::audit::AuditSink\`" "$L"); codes=$(grep -a -E "^error\[E[0-9]+\]" "$L" | sort -u | wc -l); kept=$(grep -a -c -F -x "test src/composition.rs - composition (line 22) ... ignored" "$L"); promised=0; for t in audit::BoundedText audit::BoundedText::whole audit::BoundedText::head_of audit::BoundedText::head_of_rendered audit::BoundedText::is_truncated audit::TokenEvent::timestamp; do grep -a -q -E "^test src/audit\.rs - $t \(line [0-9]+\) \.\.\. ok$" "$L" && promised=$((promised+1)); done; blocks=0; for b in "/// \`\`\`\n/// # use schubert::audit::BoundedText;\n/// let whole = BoundedText::whole(\"alice\");\n/// assert_eq!((whole.text.as_str(), whole.original_bytes), (\"alice\", 5));\n/// assert!(!whole.is_truncated());\n///\n/// assert_eq!(BoundedText::MAX_BYTES, 256);\n/// let cut = BoundedText::head_of(&\"p\".repeat(296));\n/// assert_eq!(cut.text.len(), 256);\n/// assert_eq!(cut.original_bytes, 296);\n/// assert!(cut.is_truncated());\n/// \`\`\`" "    /// \`\`\`\n    /// # use schubert::audit::BoundedText;\n    /// let long = BoundedText::whole(\"p\".repeat(300));\n    /// assert_eq!(long.text.len(), 300);\n    /// assert!(!long.is_truncated());\n    /// \`\`\`" "    /// \`\`\`\n    /// # use schubert::audit::BoundedText;\n    /// // 255 one-byte characters, then a two-byte one that no longer fits.\n    /// let text = format!(\"{}é{}\", \"a\".repeat(255), \"z\".repeat(50));\n    /// let cut = BoundedText::head_of(&text);\n    /// assert_eq!(cut.text, \"a\".repeat(255));\n    /// assert_eq!(cut.original_bytes, 307);\n    /// \`\`\`" "    /// \`\`\`\n    /// # use schubert::audit::BoundedText;\n    /// let rendered = BoundedText::head_of_rendered(&format_args!(\"{}-{}\", \"read\", 7));\n    /// assert_eq!(rendered, BoundedText::whole(\"read-7\"));\n    ///\n    /// // 255 one-byte characters; then a two-byte one that does not fit; then\n    /// // a piece that would. The head ends at the cut.\n    /// struct Pieces<'\''a>(&'\''a [&'\''a str]);\n    /// impl core::fmt::Display for Pieces<'\''_> {\n    ///     fn fmt(&self, f: &mut core::fmt::Formatter<'\''_>) -> core::fmt::Result {\n    ///         for piece in self.0 {\n    ///             f.write_str(piece)?;\n    ///         }\n    ///         Ok(())\n    ///     }\n    /// }\n    /// let long = \"a\".repeat(255);\n    /// let cut = BoundedText::head_of_rendered(&Pieces(&[&long, \"é\", \"z\"]));\n    /// assert_eq!(cut.text, long);\n    /// assert_eq!(cut.original_bytes, 258);\n    /// \`\`\`" "    /// \`\`\`\n    /// # use schubert::audit::BoundedText;\n    /// assert!(!BoundedText::whole(\"alice\").is_truncated());\n    /// assert!(BoundedText::head_of(&\"p\".repeat(300)).is_truncated());\n    /// \`\`\`" "    /// \`\`\`\n    /// # use schubert::audit::TokenEvent;\n    /// let event = TokenEvent::GrantRevoked { nonce: [7u8; 16], timestamp: 1_700_000_000_000 };\n    /// assert_eq!(event.timestamp(), 1_700_000_000_000);\n    /// \`\`\`"; do blk "$(printf "%b" "$b")" && blocks=$((blocks+1)); done; echo "doc-test-nodefault.log exit=$rc; summary: $summary; known failure diagnostic=$known, distinct error codes=$codes; baseline ignored=$kept; promised examples passing=$promised/6, their complete blocks present=$blocks/6"; test $rc -eq 101 -a "$summary" = "test result: FAILED. 22 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out" -a $known -eq 1 -a $codes -eq 1 -a $kept -eq 1 -a $promised -eq 6 -a $blocks -eq 6'
+bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$G"; norm() { sed -n "/^warning: /,\$p" "$1" | sed -e "/generated [0-9][0-9]* warnings\?\$/,\$d" -e "s/^\( *--> [^:]*\):[0-9]*:[0-9]*\$/\1/" -e "/^ *[0-9][0-9]* |/{s/^ *[0-9][0-9]* |/ |/;b}" -e "/^ *| *[\^ ]*\$/d" -e "/^ *[\^][\^ ]*\$/d"; }; count() { grep -a -c "^warning: " "$1"; }; cargo doc --no-default-features --no-deps > "$G/doc-nodefault.log" 2>&1; rc=$?; B=$(mktemp -d); git archive 7f9a0fc | tar -x -C "$B"; (cd "$B" && cargo doc --no-default-features --no-deps > doc.log 2>&1); rb=$?; norm "$B/doc.log" > "$G/warns-baseline-nodefault.txt"; norm "$G/doc-nodefault.log" > "$G/warns-nodefault.txt"; cb=$(count "$B/doc.log"); ct=$(count "$G/doc-nodefault.log"); rm -rf "$B"; diff "$G/warns-baseline-nodefault.txt" "$G/warns-nodefault.txt"; d=$?; nb=$(wc -c < "$G/warns-baseline-nodefault.txt"); echo "doc-nodefault.log exit=$rc; rustdoc warnings: $((ct-1)), at 7f9a0fc: $((cb-1)); normalized baseline: $nb bytes; diagnostics diff exit=$d"; test $rc -eq 0 -a $rb -eq 0 -a $d -eq 0 -a $nb -gt 0 -a $((cb-1)) -eq 22 -a $((ct-1)) -eq 22'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo check --no-default-features --features crypto > "$G/check-nodefault-crypto.log" 2>&1; rc=$?; tail -5 "$G/check-nodefault-crypto.log"; echo "check-nodefault-crypto.log exit=$rc"; exit $rc'
-bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$G"; cargo test --no-default-features --features crypto --lib > "$G/test-nodefault-crypto-lib.log" 2>&1; rc=$?; grep -a -E "^test result|^error" "$G/test-nodefault-crypto-lib.log" | head -5; a=$(grep -a -E "^test result" "$G/test-nodefault-crypto-lib.log" | head -1); case "$a" in "test result: ok. 132 passed; 0 failed; 0 ignored;"*) t=ok;; *) t=BAD;; esac; echo "test-nodefault-crypto-lib.log exit=$rc; $t (${a:-no result line})"; test $rc -eq 0 -a "$t" = ok'
+bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$G"; cargo test --no-default-features --features crypto --lib > "$G/test-nodefault-crypto-lib.log" 2>&1; rc=$?; grep -a -E "^test result|^error" "$G/test-nodefault-crypto-lib.log" | head -5; a=$(grep -a -E "^test result" "$G/test-nodefault-crypto-lib.log" | head -1); case "$a" in "test result: ok. 133 passed; 0 failed; 0 ignored;"*) t=ok;; *) t=BAD;; esac; echo "test-nodefault-crypto-lib.log exit=$rc; $t (${a:-no result line})"; test $rc -eq 0 -a "$t" = ok'
 ```
 
 Green is the **compound gate's** exit status. A producer's own status is
@@ -2646,9 +2688,11 @@ evidence, not the verdict: gate 14's `cargo test` exits 101 on the one known
 failure and the gate is green; a test run that exits 0 with one test more
 ignored is red. Each gate echoes the producer's status and its reconciliation
 conditions on the last line — never an empty or filtered display. The exact
-counts are properties of this revision and of the toolchain it was verified
-with, `rustc 1.97.1` (`rust-toolchain.toml`); they fail closed rather than
-endure.
+counts are properties of this revision and of the toolchain they were
+verified with: `rustc 1.102.0-nightly (6181cc4f0 2026-11-28)`, the `nightly`
+channel `rust-toolchain.toml` selects. The channel floats, and with it the
+byte counts of the two normalised rustdoc baselines; the gates fail closed
+rather than endure.
 
 Reconciliation:
 
@@ -2665,19 +2709,23 @@ Reconciliation:
   log as binary and report nothing at all (round 3), so every `grep` reads
   its log as text (`-a`) and an empty count is a failure, not a pass. The
   four lines do not move: none of the four files is edited above the
-  doctest. Gate 17 holds its own configuration to the same standard: 132
+  doctest. Gate 17 holds its own configuration to the same standard: 133
   passed, 0 ignored.
 - **Rustdoc.** Under default features `cargo doc --no-deps` exits 0 at
   `7f9a0fc` carrying 20 warnings, all pre-existing and all outside this
   unit's edits (premise 16). That gate therefore builds `7f9a0fc` beside the working tree and
   requires the **same diagnostics, in the same order, with line and column
   numbers removed** — so what is compared is each warning's message, its
-  file, and the source line it quotes. The caret lines rustdoc draws under a
-  quoted line are dropped as whole lines, and only those: a line made of
-  nothing but carets. A caret that is *part of* the quoted source stays.
-  (Round 4 moved a link to a doc line that differed from the original only by
-  a trailing `^`; the normaliser stripped carets from every line, called the
-  two identical, and both gates stayed green.) A new broken link fails it. So
+  file, and the source line it quotes. The annotation lines rustdoc draws
+  under a quoted line are dropped as whole lines, and only those: lines made
+  of nothing but spaces, carets and — if present — the gutter bar. A numbered
+  line is a quoted source line and is kept whole whatever it holds: the
+  number is removed only after the line has been recognised as source, so a
+  source line made of carets is not mistaken for an annotation. (Round 4
+  moved a link to a doc line that differed from the original only by a
+  trailing `^`; the normaliser stripped carets from every line, called the
+  two identical, and both gates stayed green. Round 5 showed revision 5
+  still deleting a numbered caret-only source line.) A new broken link fails it. So
   does a broken link that *moves to a differently worded doc line*, which a
   count or a bag of messages cannot see (round 2 moved one and a
   message-multiset gate stayed green). It does **not** catch a link whose doc
@@ -2696,23 +2744,40 @@ Reconciliation:
   17). The gate requires one exact shape — 22 passed (the 16 at `7f9a0fc` plus
   the six this unit adds that need no `std`: the five `BoundedText` examples
   and `TokenEvent::timestamp`), the one known failure, 1 ignored — **and
-  checks it by identity, not only by total**: the failure must be the audit
-  module's own example (`src/audit.rs - audit`), the ignored doctest must be
-  exactly `composition (line 22)`, and each of the six new examples must pass
-  under its own name. Revision 4's gate counted only: one baseline doctest
-  made runnable and one new example ignored in exchange kept every number and
-  passed (round 4), and its known-failure pattern was a regex with an
-  unescaped dot. Line numbers are not pinned — they are a property of
-  formatting, and the reviewer's tree reported one of them differently from
-  the author's. A name does not see a *body*, so the gate also requires each example's
-  closing assertion to be present in `src/audit.rs` as a whole line: an
-  example replaced wholesale by another that passes fails as well (round 4's
-  simplest escape). `cargo test --no-default-features --features crypto --lib` is green
-  at `7f9a0fc` and has to stay exactly as it was: 132 passed, 0 ignored. The
-  unit tests of `src/crypto.rs` compile without `std`, so a test there that
-  needs a sink breaks the configuration (gate 17; revision 2 did exactly
-  that), and one marked `ignore` only without `std` would otherwise hide in
-  it (revision 3's gate 17 did not look).
+  checks it by identity, not only by total**:
+  - the failure must be the audit module's own example (`src/audit.rs - audit`)
+    *and* its diagnostic must be exactly the baseline's —
+    `error[E0432]: unresolved import `schubert::audit::AuditSink`` — with no
+    other error code anywhere in the log. A different failure under the same
+    module name is not the known failure (round 5 replaced it with an
+    unresolved trait and the gate stayed green);
+  - the ignored doctest must be exactly `composition (line 22)`;
+  - each of the six new examples must pass under its own name, **and its
+    complete block** — opening fence to closing fence, hidden lines included —
+    must occur in `src/audit.rs` as contiguous whole lines. (An apostrophe is
+    written `'\''` in those six strings, because the gate is quoted for the
+    shell.)
+  Revision 4's gate counted only: one baseline doctest made runnable and one
+  new example ignored in exchange kept every number and passed (round 4), and
+  its known-failure pattern was a regex with an unescaped dot. Revision 5's
+  gate checked a name in the transcript and a closing assertion somewhere in
+  the file, as two disconnected facts: the original example turned to text
+  with a passing substitute under the same method satisfied both (round 5).
+  More was wrong than the gate. Correctness rested on the example alone, and
+  an example is documentation: with the splice mutant B16 applied and the
+  example's input folded into one `format_args!`, **all seventeen gates were
+  green** (round 5). So the witness now also lives where it belongs — unit
+  test U3, which needs neither `std` nor any example — and the gate reads
+  whole blocks.
+  Line numbers are not pinned for the six examples or for the known failure;
+  they are a property of formatting. The baseline ignored doctest keeps its
+  whole label, because this unit does not edit its file.
+  `cargo test --no-default-features --features crypto --lib` is green at
+  `7f9a0fc` with 132 passed and has to show exactly 133: those 132 and U3.
+  The unit tests of `src/crypto.rs` compile without `std`, so a test there
+  that needs a sink breaks the configuration (gate 17; revision 2 did
+  exactly that), and one marked `ignore` only without `std` would otherwise
+  hide in it (revision 3's gate 17 did not look).
 - **What ran.** The `token_lifecycle_audit` target is built and run in every
   configuration and must report **20** tests passed under `--features crypto`,
   **26** under `--features crypto,policy` and `--all-features`, and
@@ -2728,11 +2793,11 @@ gate is the exit status):
 
 | Configuration | `7f9a0fc` | With this unit | Gain |
 |---|---:|---:|---|
-| default | 160 | **171** | +1 unit, +10 doc |
-| `--features serde` | 169 | **180** | +1 unit, +10 doc |
-| `--features crypto` | 231 | **265** | +20 integration, +2 unit, +12 doc |
-| `--features crypto,policy` | 263 | **303** | +26 integration, +2 unit, +12 doc |
-| `--all-features` | 338 | **378** | +26 integration, +2 unit, +12 doc |
+| default | 160 | **172** | +2 unit, +10 doc |
+| `--features serde` | 169 | **181** | +2 unit, +10 doc |
+| `--features crypto` | 231 | **266** | +20 integration, +3 unit, +12 doc |
+| `--features crypto,policy` | 263 | **304** | +26 integration, +3 unit, +12 doc |
+| `--all-features` | 338 | **379** | +26 integration, +3 unit, +12 doc |
 
 Finish with: files touched, each gate's exit line and count, and any
 ambiguity resolved and how.
@@ -2852,6 +2917,36 @@ before it was adopted; none was rejected.
 | 5 P3 | "Green is each producer's own exit status" — but gate 14's producer exits 101 and the default rustdoc build exits 0 | read | green is the compound gate's status; default rustdoc is warning-bearing, not red; toolchain recorded | *Completion gates* |
 | 6 P3 | The appendix's illustrative doctest named line 261; the reviewer's tree reported 262 | not reproducible from the retained evidence | the example no longer names a line; gate 14 pins no doctest line numbers | appendix, gate 14 |
 
+## Revision 6 notes
+
+Round 5 confirmed 3 of the 6 revision-5 amendments closed and reopened 3. It
+passed all seventeen gates on a tree carrying the splice mutant B16, once the
+`head_of_rendered` example's input was folded into one `format_args!` — which
+is the most serious finding of the review: revision 5 would have shipped a
+wrong implementation. It found 7 defects and one ambiguity; each was
+reproduced on the revision-5 tree before it was adopted, and none was
+rejected.
+
+| # | Round-5 finding | Reproduced as | Change | Pinned by |
+|---|---|---|---|---|
+| 1 P1 | Gate 14 established a name in the transcript and an assertion somewhere in the file, not that the promised example executed; B16 plus a folded example passed all 17 gates | B16 applied, example's input folded: 16 of 16 gates run, green | unit test **U3** carries the three-piece witness and needs no `std`; the gate requires each example's **complete block** as contiguous whole lines; the claim is rewritten to what the gate does | U3; gate 14 |
+| 2 P1 | Any failure under the module name `audit` passed as the known one | read; the log does carry `error[E0432]: unresolved import …AuditSink` | the known failure is bound to its diagnostic, and no other error code may appear | gate 14 |
+| 3 P2 | U2 recorded one event, so a poisoned write that truncated or pruned the history was invisible | read; accepted | U2 records three distinct events and compares the whole vector before and after; S11 and S12 added | U2 |
+| 4 P2 | The normaliser removed the source number before deciding what was annotation, so a numbered caret-only source line was deleted; unprefixed annotations were kept | read; fixture replayed | a numbered line is recognised as source first; two deletion patterns, with and without the gutter | gates 9, 15 |
+| 5 P3 | The toolchain was cited as `rustc 1.97.1`; the gates ran on the `nightly` channel the repository selects | `rustc --version` inside the tree: `1.102.0-nightly (6181cc4f0 2026-11-28)` | the version and commit are recorded; the channel is said to float | *Completion gates* |
+| 6 P3 | "Gate 14 pins no doctest line numbers" — but it pins `composition (line 22)` | read | scoped: the six examples and the known failure are unpinned; the baseline ignored doctest keeps its label | *Completion gates* |
+| 7 P3 | Rows for E11, S2, S6 and S9 cited source where the appendix promised a separating observation | read | each row names its discriminator; the source-exhaustiveness category is added | appendix |
+| 8 — | Two faithful applications differed by one blank line before `impl InMemoryAudit`, which is why the doctest line numbers differed (261 against 262) | my tree against the reviewer's description | C1.3 now says the blank line stays | C1.3 |
+
+Author-side evidence on the applied revision 6, under CI's forced colour:
+17/17 gates green (172 / 181 / 266 / 304 / 379; audit target 20 / 26 / 26;
+`--no-default-features --features crypto --lib` 133); the splice bug with the
+example's input folded fails all five test gates and gate 14; a text block
+with a passing substitute, a renamed failure, an exchanged doctest and a
+renamed file each fail gate 14; a numbered caret-only source line survives
+the normaliser while unprefixed annotation lines do not; the tree is restored
+byte-identical after every planted regression.
+
 ## Appendix — mutation inventory
 
 Author-side evidence, run against the tests above on a scratch copy of the
@@ -2861,11 +2956,12 @@ test failed; **build** means a test target stopped compiling because a test
 asserts the removed property; **pinned** means no test in this contract
 distinguishes the mutant from the contract: the property is enforced by the
 verbatim text and by review, not by observation. What *would* separate a
-pinned mutant is named in its row — an allocation count, or an input no test
-can produce, under which the recorded events *differ* — and is listed under
-*Tests* as untested. Survival is never evidence of equivalence.
+pinned mutant is named in its row — an allocation count; an input no test
+can produce, under which the recorded events *differ*; or, for
+exhaustiveness, a variant the enum does not yet have — and the first two are
+listed under *Tests* as untested. Survival is never evidence of equivalence.
 
-Eight rules the harness holds itself to, each learned the hard way while
+Ten rules the harness holds itself to, each learned the hard way while
 writing it:
 
 - A mutant is never scored unless the log shows a test target actually ran.
@@ -2886,6 +2982,17 @@ writing it:
   carets from every line of a rustdoc diagnostic also stripped them from the
   quoted source, and a moved link that differed by one `^` compared equal
   (round 4). Drop annotation lines whole; never edit the quoted line.
+- A gate can only vouch for what it reads, and a doctest is documentation
+  first. Revision 5's gate 14 saw a name in a transcript and an assertion
+  somewhere in a file; a wrong implementation whose example had been
+  weakened passed every gate. A property the contract depends on belongs in
+  a test the gate counts (round 5).
+- Run a gate the way it is written. The author's runner stripped `bash -c '
+  and the closing quote and handed bash only the inner text — one quoting
+  layer too few — and reported a green gate red (revision 6). A backtick is
+  command substitution inside double quotes, too: escape it as you escape a
+  quote, and dry-run a gate that carries data before anything is built on
+  it.
 - A quote inside a fixed-string pattern ends the shell string that holds
   it. Gate 14's fifth assertion contained `"p"`; bash silently glued the
   pattern to `&p.repeat(300)`, five of six matched, and the gate — correctly
@@ -2917,7 +3024,7 @@ and was removed rather than renumbered.
 | E8 | `GrantIssued` reports `expires_at: None` | killed | T1, T2 |
 | E9 | `GrantIssued` offered at function entry | killed | T3 |
 | E10 | `GrantIssued` offered after wire limits, before partitions | killed | T3 |
-| E11 | `GrantIssued` offered after validation, before signing | **pinned** | — (C2.5 text) |
+| E11 | `GrantIssued` offered after validation, before signing | **pinned** | — only the allocation count on entry to a panicking sink (C2.5 text) |
 | E12 | `GrantDenied` not offered | killed | T4 |
 | E13 | denial offered only when expired | killed | T5 |
 | E14 | denial offered only when invalid | killed | T4, T6, T15 |
@@ -2957,22 +3064,23 @@ and was removed rather than renumbered.
 | B11 | `head_of_rendered` counts the kept bytes as the original | killed | T20 |
 | B12 | an empty refusal name reported as `Some("")` | killed | T11 |
 | S1 | `GrantRevoked` offered before the tombstone is inserted | killed | T23 |
-| S2 | every event built eagerly, sink or not | **pinned** | — (C1.4 text) |
+| S2 | every event built eagerly, sink or not | **pinned** | — only the allocation count of a sinkless issuance or denial (C1.4 text) |
 | S3 | `verify` bypasses the clock seam entirely | **pinned** | — under a failed clock it records no denial where the contract records one; no test can fail the clock. C2.8 text; `dead_code` under `-D warnings` fails this one |
 | S3b | `verify` applies `?` itself, then passes `Ok` to the seam | **pinned** | — same difference in recorded events; no test or lint sees it (C2.8 text) |
 | S4 | sink method named `record`, in the library and the test sinks alike | **build** | U2 and T24 (E0034: `record(…)` on an `InMemoryAudit` is ambiguous) |
 | S5 | unwind bounds dropped from the trait | **build** | T24 (E0277) |
-| S6 | `denial_of` collapses to a catch-all | **pinned** | — (C2.10 text) |
+| S6 | `denial_of` collapses to a catch-all | **pinned** | — a 26th `SchubertError` variant: the compiler refuses the contract's match and accepts the catch-all; a property of the source (C2.10 text) |
 | S7 | `InMemoryAudit::record_token` unwraps its lock | killed | U2 (a write after the poison must succeed and add nothing) |
 | S8 | a poisoned `token_events()` returns empty | killed | U2 |
-| S9 | denial payload built before the sink check | **pinned** | — (C2.9 text) |
+| S9 | denial payload built before the sink check | **pinned** | — only the allocation count of a sinkless denial (C2.9 text) |
 | S10 | a poisoned write replaces everything recorded before it | killed | U2 (what is read back after the write equals what was read before) |
-| B16 | a cut piece leaves its leftover budget to later pieces | killed | `head_of_rendered` doc example |
+| S11 | a poisoned write truncates the history to its first event | killed | U2 (three events are recorded before the poison) |
+| S12 | a poisoned write drops one event from the middle of the history | killed | U2 (three events are recorded before the poison) |
+| B16 | a cut piece leaves its leftover budget to later pieces | killed | U3; also the `head_of_rendered` doc example |
 | B17 | `None` keyed on an empty capability name | killed | T26 |
 | P12 | reported `Expired` only for a past-expiry grant with a mismatched issuer | killed | T5 |
 
-Author-side result on revision 5: **63 mutants — 55 killed by tests, 2 killed
-at build, 6 survive, all six pinned** (E11, S2, S3, S3b, S6, S9). S7 joined
-the killed when U2 gained its second half (round 3, finding 7); S10 was
-added in revision 5 and is killed by the same comparison (round 4, finding
-4).
+Author-side result on revision 6: **65 mutants — 57 killed by tests, 2 killed
+at build, 6 survive, all six pinned** (E11, S2, S3, S3b, S6, S9). S11 and S12
+were added after round 5 and are killed by U2; B16 is now killed first by
+U3, and only then by the example.
