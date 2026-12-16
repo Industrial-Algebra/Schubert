@@ -732,6 +732,19 @@ mod bounded_text_tests {
         let cut = BoundedText::head_of_rendered(&Pieces(&[&full, "b"]));
         assert_eq!(cut.text, full);
         assert_eq!(cut.original_bytes, 257);
+
+        // A two-byte character that fits is kept, and what comes after it and
+        // does not fit is not — in its own piece or in the same one.
+        let mut expected = "a".repeat(254);
+        expected.push('é');
+        let cut = BoundedText::head_of_rendered(&Pieces(&[&"a".repeat(254), "éz"]));
+        assert_eq!(cut.text, expected);
+        assert_eq!(cut.original_bytes, 257);
+        let mut same_piece = "a".repeat(254);
+        same_piece.push_str("éz");
+        let cut = BoundedText::head_of(&same_piece);
+        assert_eq!(cut.text, expected);
+        assert_eq!(cut.original_bytes, 257);
     }
 }
 ````
@@ -757,8 +770,9 @@ Notes on C1:
   separate pieces. `format_args!` would not do: it merges a trailing literal
   argument into one piece, which hides the case the example exists for.
 - Unit test U3 carries the same three-piece input, the case where everything
-  fits, and the exact-budget boundary, in `mod bounded_text_tests`, which
-  needs neither `std` nor any feature. Round 5 showed why an example
+  fits, the exact-budget boundary, and a multi-byte character that fits at
+  that boundary, in `mod bounded_text_tests`, which needs neither `std` nor
+  any feature. Round 5 showed why an example
   alone will not do: with the splice mutant B16 applied and the example's
   input folded into one `format_args!`, every gate was green.
 
@@ -2607,7 +2621,7 @@ contract's test.
 | U1 | `a_clock_failure_is_refused_and_reported_once` (in `src/crypto.rs`) | crypto | a clock reading taken before the epoch is `Err`; `verify_with_clock(grant, Err(..))` is `Err(CryptoVerificationFailed(text))` with `text` starting `clock error:`; one event; `GrantDenied` with `principal == head_of("alice")`, `nonce == grant.nonce`, `reason == Invalid` starting `crypto verification failed: clock error:` and not truncated |
 
 | U2 | `a_poisoned_lock_still_yields_what_was_recorded` (in `src/audit.rs`) | — | after recording three distinct events and panicking while holding the lock: the lock is poisoned; `token_events()` returns exactly those three, in order; a further `record_token` is `Ok(())`, and what is read back afterwards is exactly what was read before it |
-| U3 | `nothing_after_a_cut_piece_is_kept_whatever_would_still_fit` (in `src/audit.rs`) | — | the three-piece `Display` of the `head_of_rendered` example, as an ordinary test that needs no `std`: a cut piece leaves nothing after it, a longer tail after the cut still adds nothing; when everything fits every piece is kept; exactly the budget is the whole text |
+| U3 | `nothing_after_a_cut_piece_is_kept_whatever_would_still_fit` (in `src/audit.rs`) | — | the three-piece `Display` of the `head_of_rendered` example, as an ordinary test that needs no `std`: a cut piece leaves nothing after it, a longer tail after the cut still adds nothing; when everything fits every piece is kept; exactly the budget is the whole text; a two-byte character that fits at the boundary is kept, and what after it does not fit is not |
 | T26 | `a_policy_denial_for_an_empty_capability_name_still_names_it` | policy | an empty `CapabilityId` deserialized from JSON (`as_str() == ""`) is requested for `alice`: result is `Err(GrantDeniedByPolicy { principal: "alice", capability: "" })`; one event; `PolicyDenied` with `principal == whole("alice")` and `capability == Some({ text: "", original_bytes: 0 })` |
 
 In the table, `whole(..)` and `head(..)` are `BoundedText::whole` and the
@@ -3103,10 +3117,11 @@ and was removed rather than renumbered.
 | S12 | a poisoned write drops one event from the middle of the history | killed | U2 (three events are recorded before the poison) |
 | B16 | a cut piece leaves its leftover budget to later pieces | killed | U3; also the `head_of_rendered` doc example |
 | B18 | nothing after the first piece is kept, whether it would fit or not | killed | U3 (every piece is kept when everything fits); also the doc example |
+| B19 | a piece is kept whole or not at all | killed | U3 (a two-byte character that fits is kept, across pieces and within one) |
 | B17 | `None` keyed on an empty capability name | killed | T26 |
 | P12 | reported `Expired` only for a past-expiry grant with a mismatched issuer | killed | T5 |
 
-Author-side result on revision 6: **66 mutants — 58 killed by tests, 2 killed
+Author-side result on revision 6: **67 mutants — 59 killed by tests, 2 killed
 at build, 6 survive, all six pinned** (E11, S2, S3, S3b, S6, S9). S11 and S12
-were added after round 5 and are killed by U2; B16 and B18 are killed first by
-U3, and only then by the example.
+were added after round 5 and are killed by U2; B16, B18 and B19 are killed
+first by U3, and only then by the example.
