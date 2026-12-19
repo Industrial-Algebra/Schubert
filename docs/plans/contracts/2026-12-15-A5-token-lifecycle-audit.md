@@ -4,16 +4,17 @@
 **Branch:** `feature/A5-token-lifecycle-audit` (off `develop` @ `7f9a0fc`)
 **Sprint item:** Workstream A, item A5 (`docs/plans/2026-09-14-v0.6.0-sprint-plan.md`)
 **Record:** ADR-0004 (`docs/adr/0004-token-lifecycle-audit.md`, written by this unit)
-**Revision:** 7. Revision 2 followed contract review round 1 (gpt-6.3-astra,
+**Revision:** 8. Revision 2 followed contract review round 1 (gpt-6.3-astra,
 thinking high: `NEEDS-REVISION — 3 P1 / 7 P2 / 2 P3`); revision 3 round 2
 (`2 P1 / 7 P2 / 4 P3`); revision 4 round 3 (`2 P1 / 5 P2 / 2 P3`); revision 5
 round 4 (`2 P1 / 2 P2 / 2 P3`); revision 6 round 5 (`2 P1 / 2 P2 / 3 P3`);
-revision 7 round 6 (`3 P1 / 3 P2 / 3 P3`). Every finding of all six rounds
-was reproduced on the tree under review before it was adopted; none was
-rejected. What changed and why: [Revision 2 notes](#revision-2-notes),
+revision 7 round 6 (`3 P1 / 3 P2 / 3 P3`); revision 8 round 7 (`3 P1 / 2 P2 /
+3 P3`). Every finding of all seven rounds was reproduced on the tree under
+review before it was adopted; none was rejected. What changed and why: [Revision 2 notes](#revision-2-notes),
 [Revision 3 notes](#revision-3-notes), [Revision 4 notes](#revision-4-notes),
 [Revision 5 notes](#revision-5-notes), [Revision 6 notes](#revision-6-notes),
-[Revision 7 notes](#revision-7-notes).
+[Revision 7 notes](#revision-7-notes),
+[Revision 8 notes](#revision-8-notes).
 
 ## Unit / Depends on / Followed by
 
@@ -758,7 +759,7 @@ mod bounded_text_tests {
         assert_eq!(cut.original_bytes, 257);
         assert!(cut.is_truncated());
 
-        // Two bytes less, and all three fit.
+        // One byte less, and all three fit.
         let base = "a".repeat(253);
         let kept = render(&[&base, "é", "z"]);
         assert_eq!(kept.text, base + "éz");
@@ -795,6 +796,49 @@ mod bounded_text_tests {
         let cut = render(&[&"a".repeat(254), "€", "z"]);
         assert_eq!(cut.text, "a".repeat(254));
         assert_eq!(cut.original_bytes, 258);
+
+        // All of it in one statement, for every width of character and every
+        // offset a cut can land at: the head is the longest prefix of the
+        // pieces joined together that fits in the bound and ends on a
+        // character boundary, and `original_bytes` is the length of the whole.
+        let longest_prefix = |pieces: &[&str]| {
+            let all = pieces.concat();
+            let mut end = all.len().min(256);
+            while !all.is_char_boundary(end) {
+                end -= 1;
+            }
+            (all[..end].to_owned(), all.len(), end < all.len())
+        };
+        let check = |pieces: &[&str]| {
+            let (text, original_bytes, truncated) = longest_prefix(pieces);
+            let head = render(pieces);
+            assert_eq!(head.text, text, "{pieces:?}");
+            assert_eq!(head.original_bytes, original_bytes, "{pieces:?}");
+            assert_eq!(head.is_truncated(), truncated, "{pieces:?}");
+            let whole = BoundedText::head_of(&pieces.concat());
+            assert_eq!(whole.text, text, "{pieces:?}");
+            assert_eq!(whole.original_bytes, original_bytes, "{pieces:?}");
+        };
+        for (wide, width) in [("é", 2), ("€", 3), ("𝄞", 4)] {
+            // The character fits exactly at the bound, then one more byte; and
+            // one byte less, so that it and what follows all fit.
+            let base = "a".repeat(256 - width);
+            check(&[&base, wide, "z"]);
+            let base = "a".repeat(255 - width);
+            check(&[&base, wide, "z"]);
+            // The cut lands 1, 2, ... bytes into the character, in a piece of
+            // its own and after one or two kept bytes of the same piece, with
+            // a piece after it that would still fit in what was left over.
+            for into in 1..width {
+                for kept in 0..3 {
+                    let base = "a".repeat(256 - into - kept);
+                    let mut piece = "a".repeat(kept);
+                    piece.push_str(wide);
+                    check(&[&base, &piece, "z"]);
+                    check(&[&base, &piece, "yz"]);
+                }
+            }
+        }
     }
 }
 ````
@@ -822,9 +866,18 @@ Notes on C1:
 - Unit test U3 carries the same three-piece input, the case where everything
   fits, the exact-budget boundary, a multi-byte character that fits at that
   boundary, a whole multi-byte piece followed by another piece, a partly kept
-  piece with a byte left over, an empty piece, and a character of three and
-  four bytes cut at every one of its inner offsets, in
-  `mod bounded_text_tests`, which needs neither `std` nor any feature. Round 5 showed why an example
+  piece with a byte left over, an empty piece, a character of three and four
+  bytes cut at an inner offset, and then one statement of the whole property:
+  the head is the longest prefix of the pieces joined that fits in the bound
+  and ends on a character boundary, and `original_bytes` is the length of
+  all that was offered. That statement is checked through the writer and
+  through `head_of` for characters of two, three and four bytes — at exact
+  fit, one byte more, one byte less, and at every inner offset with zero, one
+  or two kept bytes before the character in the same piece and a piece after
+  it that would still fit in what was left over. All in
+  `mod bounded_text_tests`, which needs neither `std` nor any feature (round 7
+  showed the earlier cases left five mutants alive that returned wrong
+  values). Round 5 showed why an example
   alone will not do: with the splice mutant B16 applied and the example's
   input folded into one `format_args!`, every gate was green.
 
@@ -2675,7 +2728,7 @@ contract's test.
 | U1 | `a_clock_failure_is_refused_and_reported_once` (in `src/crypto.rs`) | crypto | a clock reading taken before the epoch is `Err`; `verify_with_clock(grant, Err(..))` is `Err(CryptoVerificationFailed(text))` with `text` starting `clock error:`; one event; `GrantDenied` with `principal == head_of("alice")`, `nonce == grant.nonce`, `reason == Invalid` starting `crypto verification failed: clock error:` and not truncated |
 
 | U2 | `a_poisoned_lock_still_yields_what_was_recorded` (in `src/audit.rs`) | — | after recording three distinct events and panicking while holding the lock: the lock is poisoned; `token_events()` returns exactly those three, in order; a further `record_token` is `Ok(())`, and what is read back afterwards is exactly what was read before it |
-| U3 | `nothing_after_a_cut_piece_is_kept_whatever_would_still_fit` (in `src/audit.rs`) | — | the three-piece `Display` of the `head_of_rendered` example, as an ordinary test that needs no `std`: a cut piece leaves nothing after it, a longer tail after the cut still adds nothing; when everything fits every piece is kept; exactly the budget is the whole text; a two-byte character that fits at the boundary is kept, and what after it does not fit is not; a whole multi-byte piece has its bytes taken off the budget; a partly kept piece ends the head though a byte is left over; an empty piece is not a cut; a three- and a four-byte character are cut at every inner offset |
+| U3 | `nothing_after_a_cut_piece_is_kept_whatever_would_still_fit` (in `src/audit.rs`) | — | the three-piece `Display` of the `head_of_rendered` example, as an ordinary test that needs no `std`: a cut piece leaves nothing after it, a longer tail after the cut still adds nothing; when everything fits every piece is kept; exactly the budget is the whole text; a two-byte character that fits at the boundary is kept, and what after it does not fit is not; a whole multi-byte piece has its bytes taken off the budget; a partly kept piece ends the head though a byte is left over; an empty piece is not a cut; a three- and a four-byte character are cut at an inner offset; and, against one stated oracle — the longest prefix of the pieces joined that fits in the bound and ends on a character boundary — characters of two, three and four bytes at exact fit, one byte more, one byte less, and at every inner offset with a piece after it that would still fit |
 | T26 | `a_policy_denial_for_an_empty_capability_name_still_names_it` | policy | an empty `CapabilityId` deserialized from JSON (`as_str() == ""`) is requested for `alice`: result is `Err(GrantDeniedByPolicy { principal: "alice", capability: "" })`; one event; `PolicyDenied` with `principal == whole("alice")` and `capability == Some({ text: "", original_bytes: 0 })` |
 
 In the table, `whole(..)` and `head(..)` are `BoundedText::whole` and the
@@ -2754,6 +2807,16 @@ that is byte-identical to the contract's. After such a restore, give the
 sources a new mtime or use a fresh target directory (revision 7 met this:
 three gates turned red on a restored tree until the artifacts were rebuilt).
 
+Three gates read the base commit from git — 9 and 15 to build the rustdoc
+baseline, 18 for the bytes and modes to compare against. They name it by its
+full object ID, `7f9a0fcf68c6da213ecb06df7f62a5c751a64a70`, with replacement
+objects disabled, and fail unless it resolves to a commit: `7f9a0fc` on its
+own is a name, and `git replace`, a local tag or another repository's refs
+can give that name any commit (round 7). So the tree under test must sit
+where git finds the repository — `GIT_DIR=/path/to/Schubert/.git` for a
+`git archive | tar -x` tree — or be a clone of it. Gate 18 asks git for
+nothing else: what is on disk it reads from disk.
+
 ```bash
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo fmt --all > "$G/fmt.log" 2>&1 && cargo fmt --all --check >> "$G/fmt.log" 2>&1; rc=$?; tail -5 "$G/fmt.log"; echo "fmt.log exit=$rc"; exit $rc'
 bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$G"; N=test; cargo test > "$G/$N.log" 2>&1; rc=$?; grep -a -E "test result|FAILED|error|skipping|ignored|Running" "$G/$N.log" | tail -40; grep -a -E "\.\.\. ignored" "$G/$N.log" > "$G/ignored.txt"; grep -a -v -x -F -e "test src/axum.rs - axum::AuthPrincipal (line 49) ... ignored" -e "test src/composition.rs - composition (line 22) ... ignored" -e "test src/controller.rs - controller::AccessController::check_batch (line 720) ... ignored" -e "test src/lib.rs - axum (line 137) ... ignored" "$G/ignored.txt" > "$G/ignored-unexpected.txt"; i=$(wc -l < "$G/ignored.txt"); u=$(wc -l < "$G/ignored-unexpected.txt"); a=$(awk "/Running tests\/token_lifecycle_audit.rs/{f=1;next} f&&/^test result/{print; exit}" "$G/$N.log"); case "$a" in "test result: ok. 0 passed; 0 failed; 0 ignored;"*) t=ok;; *) t=BAD;; esac; echo "$N.log exit=$rc; ignored=$i (baseline 1), unexpected=$u; audit target: $t (${a:-no result line})"; test $rc -eq 0 -a $u -eq 0 -a $i -eq 1 -a "$t" = ok'
@@ -2763,16 +2826,16 @@ bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$
 bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$G"; N=test-all; cargo test --all-features > "$G/$N.log" 2>&1; rc=$?; grep -a -E "test result|FAILED|error|skipping|ignored|Running" "$G/$N.log" | tail -40; grep -a -E "\.\.\. ignored" "$G/$N.log" > "$G/ignored.txt"; grep -a -v -x -F -e "test src/axum.rs - axum::AuthPrincipal (line 49) ... ignored" -e "test src/composition.rs - composition (line 22) ... ignored" -e "test src/controller.rs - controller::AccessController::check_batch (line 720) ... ignored" -e "test src/lib.rs - axum (line 137) ... ignored" "$G/ignored.txt" > "$G/ignored-unexpected.txt"; i=$(wc -l < "$G/ignored.txt"); u=$(wc -l < "$G/ignored-unexpected.txt"); a=$(awk "/Running tests\/token_lifecycle_audit.rs/{f=1;next} f&&/^test result/{print; exit}" "$G/$N.log"); case "$a" in "test result: ok. 26 passed; 0 failed; 0 ignored;"*) t=ok;; *) t=BAD;; esac; echo "$N.log exit=$rc; ignored=$i (baseline 4), unexpected=$u; audit target: $t (${a:-no result line})"; test $rc -eq 0 -a $u -eq 0 -a $i -eq 4 -a "$t" = ok'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo clippy --all-targets -- -D warnings > "$G/clippy.log" 2>&1; rc=$?; tail -5 "$G/clippy.log"; echo "clippy.log exit=$rc"; exit $rc'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo clippy --all-targets --all-features -- -D warnings > "$G/clippy-all.log" 2>&1; rc=$?; tail -5 "$G/clippy-all.log"; echo "clippy-all.log exit=$rc"; exit $rc'
-bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$G"; norm() { sed -n "/^warning: /,\$p" "$1" | sed -e "/generated [0-9][0-9]* warnings\?\$/,\$d" -e "s/^\( *--> [^:]*\):[0-9]*:[0-9]*\$/\1/" -e "/^ *[0-9][0-9]* |/{s/^ *[0-9][0-9]* |/ |/;b}" -e "/^ *| *[\^ ]*\$/d" -e "/^ *[\^][\^ ]*\$/d"; }; count() { grep -a -c "^warning: " "$1"; }; cargo doc --no-deps > "$G/doc.log" 2>&1; rc=$?; B=$(mktemp -d); git archive 7f9a0fc | tar -x -C "$B"; (cd "$B" && cargo doc --no-deps > doc.log 2>&1); rb=$?; norm "$B/doc.log" > "$G/warns-baseline.txt"; norm "$G/doc.log" > "$G/warns.txt"; cb=$(count "$B/doc.log"); ct=$(count "$G/doc.log"); rm -rf "$B"; diff "$G/warns-baseline.txt" "$G/warns.txt"; d=$?; nb=$(wc -c < "$G/warns-baseline.txt"); echo "doc.log exit=$rc; rustdoc warnings: $((ct-1)), at 7f9a0fc: $((cb-1)); normalized baseline: $nb bytes; diagnostics diff exit=$d"; test $rc -eq 0 -a $rb -eq 0 -a $d -eq 0 -a $nb -gt 0 -a $((cb-1)) -eq 20 -a $((ct-1)) -eq 20'
+bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$G"; norm() { sed -n "/^warning: /,\$p" "$1" | sed -e "/generated [0-9][0-9]* warnings\?\$/,\$d" -e "s/^\( *--> [^:]*\):[0-9]*:[0-9]*\$/\1/" -e "/^ *[0-9][0-9]* |/{s/^ *[0-9][0-9]* |/ |/;b}" -e "/^ *| *[\^ ]*\$/d" -e "/^ *[\^][\^ ]*\$/d"; }; count() { grep -a -c "^warning: " "$1"; }; cargo doc --no-deps > "$G/doc.log" 2>&1; rc=$?; W="git --no-replace-objects"; C=7f9a0fcf68c6da213ecb06df7f62a5c751a64a70; kind=$($W cat-file -t "$C" 2>/dev/null); B=$(mktemp -d); $W archive "$C" > "$G/base.tar"; ga=$?; tar -x -C "$B" < "$G/base.tar"; (cd "$B" && cargo doc --no-deps > doc.log 2>&1); rb=$?; norm "$B/doc.log" > "$G/warns-baseline.txt"; norm "$G/doc.log" > "$G/warns.txt"; cb=$(count "$B/doc.log"); ct=$(count "$G/doc.log"); rm -rf "$B"; diff "$G/warns-baseline.txt" "$G/warns.txt"; d=$?; nb=$(wc -c < "$G/warns-baseline.txt"); echo "doc.log exit=$rc; base=$kind/$ga; rustdoc warnings: $((ct-1)), at 7f9a0fc: $((cb-1)); normalized baseline: $nb bytes; diagnostics diff exit=$d"; test $rc -eq 0 -a $ga -eq 0 -a "$kind" = commit -a $rb -eq 0 -a $d -eq 0 -a $nb -gt 0 -a $((cb-1)) -eq 20 -a $((ct-1)) -eq 20'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps > "$G/doc-all.log" 2>&1; rc=$?; tail -5 "$G/doc-all.log"; echo "doc-all.log exit=$rc"; exit $rc'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo check --target wasm32-unknown-unknown --no-default-features > "$G/wasm-nodefault.log" 2>&1; rc=$?; tail -5 "$G/wasm-nodefault.log"; echo "wasm-nodefault.log exit=$rc"; exit $rc'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo check --target wasm32-unknown-unknown --features wasm > "$G/wasm-feature.log" 2>&1; rc=$?; tail -5 "$G/wasm-feature.log"; echo "wasm-feature.log exit=$rc"; exit $rc'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; mdbook build > "$G/mdbook.log" 2>&1; rc=$?; tail -5 "$G/mdbook.log"; echo "mdbook.log exit=$rc"; exit $rc'
-bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$G"; L="$G/doc-test-nodefault.log"; cargo test --doc --no-default-features > "$L" 2>&1; rc=$?; grep -a -E "^test result|\.\.\. (FAILED|ignored)" "$L"; summary=$(grep -a -E "^test result" "$L" | sed -E "s/; finished in [0-9.]+s\$//"); failed=$(grep -a -c -E "^test src/audit\.rs - audit \(line [0-9]+\) \.\.\. FAILED\$" "$L"); failed_all=$(grep -a -c -E "^test .* \.\.\. FAILED\$" "$L"); kept=$(grep -a -c -F -x "test src/composition.rs - composition (line 22) ... ignored" "$L"); promised=0; for t in audit::BoundedText audit::BoundedText::whole audit::BoundedText::head_of audit::BoundedText::head_of_rendered audit::BoundedText::is_truncated audit::TokenEvent::timestamp; do [ "$(grep -a -c -E "^test src/audit\.rs - $t \(line [0-9]+\) \.\.\. ok\$" "$L")" = 1 ] && promised=$((promised+1)); done; known=$(grep -a -c -F -x -- "error[E0432]: unresolved import \`schubert::audit::AuditSink\`" "$L"); where=$(grep -a -A1 -F -x -- "error[E0432]: unresolved import \`schubert::audit::AuditSink\`" "$L" | sed -n 2p | grep -a -c -E "^ *--> src/audit\.rs:[0-9]+:[0-9]+\$"); source=$(grep -a -A8 -F -x -- "error[E0432]: unresolved import \`schubert::audit::AuditSink\`" "$L" | grep -a -c -E "^ *[0-9]+ \| use schubert::audit::\{AuditSink, DecisionRecord\};\$"); panics=$(grep -a -c "panicked at" "$L"); aborts=$(grep -a -c -E "^error: aborting due to" "$L"); one=$(grep -a -c -F -x "error: aborting due to 1 previous error" "$L"); errs=$(( $(grep -a -c -E "^error" "$L") - $(grep -a -c -E "^error: (aborting due to|doctest failed|test failed|[0-9]+ target)" "$L") )); echo "doc-test-nodefault.log exit=$rc; summary: $summary; the one failed doctest is the module example=$failed of $failed_all; known failure: diagnostic=$known, located in src/audit.rs=$where, quoting its own import line=$source; error lines=$errs, abort lines=$aborts, of which one-error=$one, panics=$panics; baseline ignored=$kept; promised examples passing once each=$promised/6"; test $rc -eq 101 -a "$summary" = "test result: FAILED. 22 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out" -a $failed -eq 1 -a $failed_all -eq 1 -a $kept -eq 1 -a $promised -eq 6 -a $known -eq 1 -a $where -eq 1 -a $source -eq 1 -a $panics -eq 0 -a $aborts -eq 1 -a $one -eq 1 -a $errs -eq 1'
-bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$G"; norm() { sed -n "/^warning: /,\$p" "$1" | sed -e "/generated [0-9][0-9]* warnings\?\$/,\$d" -e "s/^\( *--> [^:]*\):[0-9]*:[0-9]*\$/\1/" -e "/^ *[0-9][0-9]* |/{s/^ *[0-9][0-9]* |/ |/;b}" -e "/^ *| *[\^ ]*\$/d" -e "/^ *[\^][\^ ]*\$/d"; }; count() { grep -a -c "^warning: " "$1"; }; cargo doc --no-default-features --no-deps > "$G/doc-nodefault.log" 2>&1; rc=$?; B=$(mktemp -d); git archive 7f9a0fc | tar -x -C "$B"; (cd "$B" && cargo doc --no-default-features --no-deps > doc.log 2>&1); rb=$?; norm "$B/doc.log" > "$G/warns-baseline-nodefault.txt"; norm "$G/doc-nodefault.log" > "$G/warns-nodefault.txt"; cb=$(count "$B/doc.log"); ct=$(count "$G/doc-nodefault.log"); rm -rf "$B"; diff "$G/warns-baseline-nodefault.txt" "$G/warns-nodefault.txt"; d=$?; nb=$(wc -c < "$G/warns-baseline-nodefault.txt"); echo "doc-nodefault.log exit=$rc; rustdoc warnings: $((ct-1)), at 7f9a0fc: $((cb-1)); normalized baseline: $nb bytes; diagnostics diff exit=$d"; test $rc -eq 0 -a $rb -eq 0 -a $d -eq 0 -a $nb -gt 0 -a $((cb-1)) -eq 22 -a $((ct-1)) -eq 22'
+bash -c 'set +e; export CARGO_TERM_COLOR=never; unset RUST_TEST_NOCAPTURE; G=target/gates/a5-1; mkdir -p "$G"; L="$G/doc-test-nodefault.log"; cargo test --doc --no-default-features > "$L" 2>&1; rc=$?; grep -a -E "^test result|\.\.\. (FAILED|ignored)" "$L"; summary=$(grep -a -E "^test result" "$L" | sed -E "s/; finished in [0-9.]+s\$//"); failed=$(grep -a -c -E "^test src/audit\.rs - audit \(line [0-9]+\) \.\.\. FAILED\$" "$L"); failed_all=$(grep -a -c -E "\.\.\. FAILED\$" "$L"); kept=$(grep -a -c -F -x "test src/composition.rs - composition (line 22) ... ignored" "$L"); ign=$(grep -a -c -E "\.\.\. ignored\$" "$L"); promised=0; for t in audit::BoundedText audit::BoundedText::whole audit::BoundedText::head_of audit::BoundedText::head_of_rendered audit::BoundedText::is_truncated audit::TokenEvent::timestamp; do [ "$(grep -a -c -E "^test src/audit\.rs - $t \(line [0-9]+\) \.\.\. ok\$" "$L")" = 1 ] && promised=$((promised+1)); done; known=$(grep -a -c -F -x -- "error[E0432]: unresolved import \`schubert::audit::AuditSink\`" "$L"); ln=$(grep -a -A1 -F -x -- "error[E0432]: unresolved import \`schubert::audit::AuditSink\`" "$L" | sed -n 2p | sed -n -E "s|^ *--> src/audit\.rs:([0-9]+):[0-9]+\$|\1|p"); where=$([ -n "$ln" ] && echo 1 || echo 0); source=$(grep -a -A8 -F -x -- "error[E0432]: unresolved import \`schubert::audit::AuditSink\`" "$L" | grep -a -c -E "^ *$ln \| use schubert::audit::\{AuditSink, DecisionRecord\};\$"); panics=$(grep -a -c "panicked" "$L"); aborts=$(grep -a -c -E "^error: aborting due to" "$L"); one=$(grep -a -c -F -x "error: aborting due to 1 previous error" "$L"); errs=$(( $(grep -a -c -E "^error" "$L") - $(grep -a -c -E "^error: (aborting due to|doctest failed|test failed|[0-9]+ target)" "$L") )); echo "doc-test-nodefault.log exit=$rc; summary: $summary; lines ending FAILED=$failed_all, of which the module example=$failed; known failure: diagnostic=$known, located at src/audit.rs line [$ln]=$where, quoting its own import at that line=$source; error lines=$errs, abort lines=$aborts, of which one-error=$one, panics=$panics; lines ending ignored=$ign, of which the baseline one=$kept; promised examples passing once each=$promised/6"; test $rc -eq 101 -a "$summary" = "test result: FAILED. 22 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out" -a $failed -eq 1 -a $failed_all -eq 1 -a $kept -eq 1 -a $ign -eq 1 -a $promised -eq 6 -a $known -eq 1 -a $where -eq 1 -a $source -eq 1 -a $panics -eq 0 -a $aborts -eq 1 -a $one -eq 1 -a $errs -eq 1'
+bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$G"; norm() { sed -n "/^warning: /,\$p" "$1" | sed -e "/generated [0-9][0-9]* warnings\?\$/,\$d" -e "s/^\( *--> [^:]*\):[0-9]*:[0-9]*\$/\1/" -e "/^ *[0-9][0-9]* |/{s/^ *[0-9][0-9]* |/ |/;b}" -e "/^ *| *[\^ ]*\$/d" -e "/^ *[\^][\^ ]*\$/d"; }; count() { grep -a -c "^warning: " "$1"; }; cargo doc --no-default-features --no-deps > "$G/doc-nodefault.log" 2>&1; rc=$?; W="git --no-replace-objects"; C=7f9a0fcf68c6da213ecb06df7f62a5c751a64a70; kind=$($W cat-file -t "$C" 2>/dev/null); B=$(mktemp -d); $W archive "$C" > "$G/base.tar"; ga=$?; tar -x -C "$B" < "$G/base.tar"; (cd "$B" && cargo doc --no-default-features --no-deps > doc.log 2>&1); rb=$?; norm "$B/doc.log" > "$G/warns-baseline-nodefault.txt"; norm "$G/doc-nodefault.log" > "$G/warns-nodefault.txt"; cb=$(count "$B/doc.log"); ct=$(count "$G/doc-nodefault.log"); rm -rf "$B"; diff "$G/warns-baseline-nodefault.txt" "$G/warns-nodefault.txt"; d=$?; nb=$(wc -c < "$G/warns-baseline-nodefault.txt"); echo "doc-nodefault.log exit=$rc; base=$kind/$ga; rustdoc warnings: $((ct-1)), at 7f9a0fc: $((cb-1)); normalized baseline: $nb bytes; diagnostics diff exit=$d"; test $rc -eq 0 -a $ga -eq 0 -a "$kind" = commit -a $rb -eq 0 -a $d -eq 0 -a $nb -gt 0 -a $((cb-1)) -eq 22 -a $((ct-1)) -eq 22'
 bash -c 'set +e; G=target/gates/a5-1; mkdir -p "$G"; cargo check --no-default-features --features crypto > "$G/check-nodefault-crypto.log" 2>&1; rc=$?; tail -5 "$G/check-nodefault-crypto.log"; echo "check-nodefault-crypto.log exit=$rc"; exit $rc'
 bash -c 'set +e; export CARGO_TERM_COLOR=never; G=target/gates/a5-1; mkdir -p "$G"; cargo test --no-default-features --features crypto --lib > "$G/test-nodefault-crypto-lib.log" 2>&1; rc=$?; grep -a -E "^test result|^error" "$G/test-nodefault-crypto-lib.log" | head -5; a=$(grep -a -E "^test result" "$G/test-nodefault-crypto-lib.log" | head -1); case "$a" in "test result: ok. 133 passed; 0 failed; 0 ignored;"*) t=ok;; *) t=BAD;; esac; echo "test-nodefault-crypto-lib.log exit=$rc; $t (${a:-no result line})"; test $rc -eq 0 -a "$t" = ok'
-bash -c 'set +e; export GIT_OPTIONAL_LOCKS=0; G=target/gates/a5-1; mkdir -p "$G"; { git -c core.quotePath=false diff --name-only 7f9a0fc; git -c core.quotePath=false ls-tree -r -z --name-only 7f9a0fc | while IFS= read -r -d "" p; do { [ -f "$p" ] && git cat-file -p "7f9a0fc:$p" | cmp -s - "$p"; } || echo "$p"; done; git -c core.quotePath=false ls-files --others --exclude-standard; } | sort -u > "$G/changed.txt"; printf "%s\n" CHANGELOG.md book/src/api/audit.md book/src/api/crypto.md book/src/guide/crdt.md docs/adr/0004-token-lifecycle-audit.md docs/plans/contracts/2026-12-15-A5-token-lifecycle-audit.md src/audit.rs src/crdt.rs src/crypto.rs tests/token_lifecycle_audit.rs | sort > "$G/expected.txt"; diff "$G/expected.txt" "$G/changed.txt" > "$G/tree-unexpected.txt"; t=$?; printf "%s  %s\n" be33e4d115a8a2232a72a9be83812ba40031bfd173d4223bdec8c83656d815f5 CHANGELOG.md fee432df3f9a8da93c3b9e55b6b6506e4968a8df9f1a6ce6863d6c0778b19a2b book/src/api/audit.md 7f20156e9152c8a4836f8d5a9f01e49719c4fc0c93bd648dc381542cc918aa90 book/src/api/crypto.md d08f031e27e32cc8eca932bfa74e087401830322147c0a1cb0ac176946dfc99f book/src/guide/crdt.md 84480269bd6a8ca124457336e35f40a20a0725f4ae69c8513f253e6c4bfd3297 docs/adr/0004-token-lifecycle-audit.md 497dd8fc62aeb9e17ea0daa9abe90b44d0ecb28ab6e7c8454491795068f51cca src/audit.rs b82ee918c5f3ca835d7bda36ce24d50da3a71c3dd690c8f41b2c364e7b1b9e87 src/crdt.rs 8ba5d25db35cdaaa24f01efb477ed04a93e0fbcba0231d062836fcb0e72cb1f5 src/crypto.rs b2b5c6736894cac85aee10ce0dcb2896a1be62ca2bf9d64240104040f82f3dfc tests/token_lifecycle_audit.rs | sha256sum -c --quiet > "$G/tree-hashes.txt" 2>&1; h=$?; echo "tree against 7f9a0fc: changed paths are exactly the contract and its nine files=$t (0 = yes); their bytes are the contract=$h (0 = yes, 9 of 9)"; test $t -eq 0 -a $h -eq 0'
+bash -c 'set +e; export GIT_OPTIONAL_LOCKS=0 LC_ALL=C; B=7f9a0fcf68c6da213ecb06df7f62a5c751a64a70; W="git --no-replace-objects"; G=target/gates/a5-1; mkdir -p "$G"; : > "$G/tree-wrong.txt"; : > "$G/tree-git.err"; kind=$($W cat-file -t "$B" 2>>"$G/tree-git.err"); gk=$?; $W ls-tree -r -z "$B" > "$G/tree-base.txt" 2>>"$G/tree-git.err"; gl=$?; $W ls-tree -r -z --name-only "$B" > "$G/tree-names0.txt" 2>>"$G/tree-git.err"; gn=$?; tr "\0" "\n" < "$G/tree-names0.txt" > "$G/tree-names.txt"; t=$(printf "\t"); tracked=0; bad=0; while IFS= read -r -d "" e; do m=${e%% *}; r=${e#* }; r=${r#* }; s=${r%%"$t"*}; p=${e#*"$t"}; tracked=$((tracked+1)); if [ "$m" = 100755 ]; then [ -x "$p" ]; x=$?; else [ ! -x "$p" ]; x=$?; fi; if { [ "$m" = 100644 ] || [ "$m" = 100755 ]; } && [ -f "$p" ] && [ ! -L "$p" ] && [ $x -eq 0 ]; then case "$p" in CHANGELOG.md|book/src/api/audit.md|book/src/api/crypto.md|book/src/guide/crdt.md|src/audit.rs|src/crdt.rs|src/crypto.rs) ;; *) { $W cat-file blob "$s" 2>>"$G/tree-git.err" | cmp -s - "$p"; } || { echo "bytes $p" >> "$G/tree-wrong.txt"; bad=$((bad+1)); } ;; esac; else echo "$m $p" >> "$G/tree-wrong.txt"; bad=$((bad+1)); fi; done < "$G/tree-base.txt"; for p in tests/token_lifecycle_audit.rs docs/adr/0004-token-lifecycle-audit.md docs/plans/contracts/2026-12-15-A5-token-lifecycle-audit.md; do { [ -f "$p" ] && [ ! -L "$p" ] && [ ! -x "$p" ]; } || { echo "new $p" >> "$G/tree-wrong.txt"; bad=$((bad+1)); }; done; find . \( -path ./target -o -path ./.git -o -path ./book/book \) -prune -o ! -type d -printf "%P\0" > "$G/tree-present0.txt" 2>>"$G/tree-git.err"; fr=$?; { cat "$G/tree-names.txt"; printf "%s\n" tests/token_lifecycle_audit.rs docs/adr/0004-token-lifecycle-audit.md docs/plans/contracts/2026-12-15-A5-token-lifecycle-audit.md; } | sort > "$G/expected.txt"; tr "\0" "\n" < "$G/tree-present0.txt" | sort > "$G/present.txt"; diff "$G/expected.txt" "$G/present.txt" > "$G/tree-inventory.diff"; iv=$?; printf "%s  %s\n" be33e4d115a8a2232a72a9be83812ba40031bfd173d4223bdec8c83656d815f5 CHANGELOG.md fee432df3f9a8da93c3b9e55b6b6506e4968a8df9f1a6ce6863d6c0778b19a2b book/src/api/audit.md 7f20156e9152c8a4836f8d5a9f01e49719c4fc0c93bd648dc381542cc918aa90 book/src/api/crypto.md d08f031e27e32cc8eca932bfa74e087401830322147c0a1cb0ac176946dfc99f book/src/guide/crdt.md 84480269bd6a8ca124457336e35f40a20a0725f4ae69c8513f253e6c4bfd3297 docs/adr/0004-token-lifecycle-audit.md 283c1a5401fcd2b4058eb6f4fc8c5fd8d7351be822a38ae4f0c739d648bf0318 src/audit.rs b82ee918c5f3ca835d7bda36ce24d50da3a71c3dd690c8f41b2c364e7b1b9e87 src/crdt.rs 8ba5d25db35cdaaa24f01efb477ed04a93e0fbcba0231d062836fcb0e72cb1f5 src/crypto.rs b2b5c6736894cac85aee10ce0dcb2896a1be62ca2bf9d64240104040f82f3dfc tests/token_lifecycle_audit.rs | sha256sum -c --quiet > "$G/tree-hashes.txt" 2>&1; h=$?; echo "tree against $B: base is a commit=$gk/$kind; git errors=$(wc -l < "$G/tree-git.err"); tracked files=$tracked (the 7 this contract rewrites are held to their digests below), wrong in bytes, type or mode=$bad; inventory diff exit=$iv (0 = exactly the tracked files, the contract and its two new files); their bytes are the contract=$h (0 = yes, 9 of 9)"; ge=$(wc -l < "$G/tree-git.err"); test $gk -eq 0 -a "$kind" = commit -a $gl -eq 0 -a $gn -eq 0 -a $ge -eq 0 -a $tracked -eq 154 -a $bad -eq 0 -a $fr -eq 0 -a $iv -eq 0 -a $h -eq 0'
 ```
 
 Green is the **compound gate's** exit status. A producer's own status is
@@ -2837,58 +2900,88 @@ Reconciliation:
   the six this unit adds that need no `std`: the five `BoundedText` examples
   and `TokenEvent::timestamp`), the one known failure, 1 ignored — **and
   checks the transcript for what a transcript can testify to**:
-  - exactly one doctest fails, and it is the audit module's own example
-    (`src/audit.rs - audit (line N)`), its label matched whole and anchored;
+  - exactly one line ends `... FAILED`, and it is the audit module's own
+    example (`src/audit.rs - audit (line N)`), its label matched whole and
+    anchored;
   - its diagnostic is exactly the baseline's —
     `error[E0432]: unresolved import `schubert::audit::AuditSink`` — once;
-    the line after it is a compiler location in `src/audit.rs`; within eight
-    lines the compiler quotes the example's own import line; the run aborted
-    on exactly one error; there is no other error line; and nothing anywhere
-    in the transcript panicked. A program's printed output is not a compiler
-    diagnostic: round 6 made a *panicking* doctest print the E0432 line and
-    the gate accepted it, and a second `compile_error!` beside the genuine
-    failure;
-  - the ignored doctest must be exactly `composition (line 22)`;
+    the line after it is a compiler location `src/audit.rs:L:C`; within eight
+    lines the compiler quotes line `L` of the file, and that line is the
+    example's own import; the run aborted on exactly one error; there is no
+    other error line; and the word `panicked` appears nowhere. A program's
+    printed output is not a compiler diagnostic: round 6 made a *panicking*
+    doctest print the E0432 line and the gate accepted it, and a second
+    `compile_error!` beside the genuine failure;
+  - exactly one line ends `... ignored`, and it is `composition (line 22)`;
   - each of the six new examples passes under its own name, exactly once.
-  What the gate no longer does is match the *source* of those examples.
-  Rounds 4, 5 and 6 each added a source check to it — a closing assertion, a
-  complete block, a block at the line its label reports — and each round the
-  reviewer substituted the example anyway: last with a `#[doc = "…"]`
-  attribute carrying a passing example while the original block sat,
-  byte-for-byte, inside an ordinary comment at the very line the label
-  reported. A transcript line is evidence of behaviour, never of provenance.
-  Provenance is gate 18's, and it is exact.
+  The gate unsets `RUST_TEST_NOCAPTURE` itself. With it inherited, the
+  transcript runs a test's name and its output together, and the faithful
+  tree failed the gate (round 7) — closed, but falsely.
+  Round 7 also fed the gate synthetic transcripts, and it accepted five
+  besides the faithful one. Four are now rejected: a second line ending
+  `... ignored`, a failure line without the `test ` prefix, the word
+  `panicked` split across lines, and a quote at any line number. The
+  fifth, a transcript fabricated to be indistinguishable from the
+  faithful one, is still accepted — no parser can refuse it — and on a
+  tree that passes gate 18 the transcript is cargo's own.
+  What the gate does not do is match the *source* of those examples. Rounds
+  4, 5 and 6 each added a source check to it and each round the reviewer
+  substituted the example anyway. A transcript line is evidence of
+  behaviour, never of provenance. Provenance is gate 18's, and it is exact.
+  With the bytes fixed by gate 18, what gate 14 adds is that the pinned
+  examples actually ran under this toolchain.
   `cargo test --no-default-features --features crypto --lib` is green at
   `7f9a0fc` with 132 passed and has to show exactly 133: those 132 and U3.
   The unit tests of `src/crypto.rs` compile without `std`, so a test there
   that needs a sink breaks the configuration (gate 17; revision 2 did
   exactly that), and one marked `ignore` only without `std` would otherwise
   hide in it (revision 3's gate 17 did not look).
-- **The tree is the contract (gate 18).** The nine files this contract writes
-  — `src/audit.rs`, `src/crypto.rs`, `src/crdt.rs`,
+- **The tree is the contract (gate 18).** Git is asked one question and the
+  filesystem every other. From git, by full object ID with replacement
+  disabled: the mode, the blob ID and the path of every file tracked at
+  `7f9a0fc` (154). From disk, for each of them: a regular file, not a
+  symlink, its executable bit as at `7f9a0fc`, its bytes equal to the blob
+  (`git cat-file blob` piped to `cmp`). The three paths this contract adds —
+  `tests/token_lifecycle_audit.rs`, ADR-0004 and itself — must be regular
+  files, not symlinks, not executable. Then, with no git involved: every
+  entry on the filesystem under the tree that is not a directory, outside
+  three roots the tools themselves generate (`target/`, `book/book/`,
+  `.git/`), must be one of those 154 paths or one of the three — compared
+  with `find`, by exact spelling, whatever git's configuration, index or
+  exclude files say. Last, the nine files this contract writes —
+  `src/audit.rs`, `src/crypto.rs`, `src/crdt.rs`,
   `tests/token_lifecycle_audit.rs`, ADR-0004, the two book API pages, the
   CRDT guide page and the CHANGELOG — must have exactly the SHA-256 the gate
-  lists; every file tracked at `7f9a0fc` is compared byte for byte with the
-  commit; and the paths that differ, together with the untracked files, must
-  be exactly those nine and the contract itself, nothing else. The byte
-  comparison is there because `git diff` trusts an index flag:
-  `git update-index --skip-worktree` hides a modified file from it (the
-  author tried this on `src/lib.rs` before dispatch, and gate 18 as first
-  written stayed green). A flag lives in `.git`, not in the tree. `git diff`
-  is kept only for what the comparison of bytes cannot see, a mode change.
-  One number per file, compared exactly: no substituted example, no added
-  attribute, no comment wrapper, no touched file outside the contract can
-  pass it. A file ignored by `.gitignore`, or by an exclusion configured
-  outside the tree, is not seen — at `7f9a0fc` the ignored paths are only
-  `/target`, `/book/book/` and `.netlify/`, none of them built. This is what "verbatim" means, made checkable. The contract itself
-  is in the list but not hashed, since it cannot contain its own digest; it
-  is the document under review. The digests are those of the tree as
-  `cargo fmt` leaves it under `rustc 1.102.0-nightly (6181cc4f0 2026-11-28)`;
-  a change of toolchain that reformats is a change the gate must surface,
-  not absorb. On the revision-6 tree, three independent applications of the
-  contract — the author's and two of the reviewer's, by different methods —
-  produced these nine digests identically. Revision 7 changes one of the nine
-  files; its digest is reproduced here by two further applications.
+  lists. The contract itself is in the list but not hashed, since it cannot
+  contain its own digest; it is the document under review. The digests are
+  those of the tree as `cargo fmt` leaves it under `rustc 1.102.0-nightly
+  (6181cc4f0 2026-11-28)`; a change of toolchain that reformats is a change
+  the gate must surface, not absorb. On the revision-6 tree, three
+  independent applications of the contract — the author's and two of the
+  reviewer's, by different methods — produced these digests identically.
+  `src/audit.rs` has changed once per revision since; its revision-7 digest
+  was confirmed by both of the reviewer's applications (round 7), and this
+  revision's is offered for the same check.
+  Why it is built this way: revision 7 asked git what the tree was, and
+  round 7 walked four wrong trees through it. `git diff` and `git ls-files`
+  read the index, the configuration and the exclude files — a staged symlink
+  is a file to them, `core.ignoreCase` hides a second spelling of a test
+  target, a line in `.git/info/exclude` hides a file cargo runs — and
+  `sha256sum` and `cmp` follow symlinks. Each of those is metadata in `.git`
+  or in a home directory, not a property of the tree. Disclosed and unseen:
+  anything under the three generated roots. None of the three is a place
+  cargo, rustdoc or mdbook looks for source or configuration. A directory
+  is not an entry: an empty directory added to the tree is not seen, and
+  there is nothing in it. A hard link at a second path is a second entry
+  and fails. The gate runs from the root of the tree; from anywhere else
+  every path is missing and it fails.
+- **The committed tree, once more.** The gates run on a working tree; what
+  ships is a commit, and only an index can hold a staged symlink. Before the
+  PR is opened, the committed tree is exported — `git --no-replace-objects
+  archive <commit> | tar -x` into an empty directory, which has no index, no
+  configuration and no excludes to consult — and gates 2 to 18 are run
+  there once more. An export of the commit is what reviewers and CI will
+  see.
 - **What ran.** The `token_lifecycle_audit` target is built and run in every
   configuration and must report **20** tests passed under `--features crypto`,
   **26** under `--features crypto,policy` and `--all-features`, and
@@ -3063,7 +3156,7 @@ byte-identical after every planted regression.
 ## Revision 7 notes
 
 Round 6 passed the faithful revision through all seventeen gates in both
-colour modes and confirmed 5 of the 8 revision-6 amendments closed — U2, the
+colour modes and confirmed 6 of the 8 revision-6 amendments closed — U2, the
 normaliser, the toolchain, the line-number wording, the discriminators, the
 blank-line instruction. It then passed a tree through the same seventeen
 gates in which the promised `whole` example never ran: a `#[doc = "…"]`
@@ -3088,8 +3181,39 @@ came from.
 | 6 P2 | A one-step boundary retreat survived and panics on a three-byte character | read; U38 survives | `€` and `𝄞` cut at inner offsets, through `head_of` and the writer | U3; B26 |
 | 7 P3 | B18 and B19 were said to be killed by the example; only U3 kills them | read | rows corrected | — |
 | 8 P3 | Editorial: "Two unit tests" (U3 omitted), the B-range short of B18–B19, a duplicated clause | read | corrected | — |
-| 9 P3 | The author's applied tree differed from the contract's by seven blank lines, so its digests were not the contract's | the reviewer's nine digests against mine: one file differed per site | the apply script keeps each block's following blank line; the nine digests now equal the reviewer's two independent applications' | gate 18's list |
+| 9 P3 | The author's applied tree differed from the contract's by seven blank lines, so its digests were not the contract's | the reviewer's nine digests against mine: four files differed, at seven sites | the apply script keeps each block's following blank line; the nine digests now equal the reviewer's two independent applications' | gate 18's list |
 | 10 | (the author's own, found attacking gate 18 before dispatch) `git update-index --skip-worktree` hid a modified `src/lib.rs` from the path set | reproduced in a clone: `git diff --name-only 7f9a0fc` printed nothing | gate 18 compares every tracked file's bytes with the commit | gate 18 |
+
+## Revision 8 notes
+
+Round 7 applied revision 7 by two independent methods: all nine digests
+matched the gate's list, all eighteen gates were green in both colour modes,
+and every round-6 escape it replayed was stopped. It then walked four wrong
+trees through all eighteen — a staged symlink where the test file should be,
+a case-aliased test file under `core.ignoreCase`, a test file hidden in
+`.git/info/exclude`, and a tree whose baseline had been replaced under the
+name `7f9a0fc` — and found five `BoundedText` mutants that returned wrong
+values through both suites. 3 P1, 2 P2, 3 P3; each was reproduced on the
+revision-7 tree before it was adopted, and none was rejected.
+
+Revision 7's mistake was to ask git what the tree was. Every round-7 escape
+is a piece of git's metadata — an index entry's type, a configuration key, an
+exclude line, a resolvable name — and none of those is a property of the
+tree. Revision 8 asks git for one immutable thing, the base commit by object
+ID, and reads everything else from disk.
+
+| # | Round-7 finding | Reproduced as | Change | Pinned by |
+|---|---|---|---|---|
+| 1 P1 | A staged symlink passed for a file — `sha256sum` and `cmp` follow links — and an executable bit on a listed file was invisible | `tests/token_lifecycle_audit.rs` and `src/audit.rs` replaced by symlinks (index mode `120000`), and `chmod +x`: gate 18 green | a regular file, not a symlink, executable bit as at the base, for every tracked path and the three new ones | gate 18 |
+| 2 P1 | The untracked inventory came from `git ls-files`: `core.ignoreCase` hid a second spelling of a test cargo ran; `.git/info/exclude` hid another | both replayed: gate 18 green, `cargo metadata` lists `STABILITY_BATCH_PARITY` | the inventory is `find`: every non-directory entry outside `target/`, `book/book/`, `.git/` must be a tracked path or one of the three | gate 18 |
+| 3 P1 | The base was a name: `git replace`, a local tag or another repository's refs gave `7f9a0fc` any commit, and gates 9 and 15 built their baseline from it | both replayed: gate 18 green | gates 9, 15 and 18 name the full object ID, disable replacement objects, require the type `commit`, and fail on git's own errors | gates 9, 15, 18 |
+| 4 P2 | U3 never met a cut with three bytes left over, or two left over after a kept prefix | U315 and U316 survive `--all-features` | the oracle, at every inner offset of two-, three- and four-byte characters, with zero, one or two kept bytes before the character and a piece after it that would still fit | U3; B28, B29, B32 |
+| 5 P2 | U3 never charged a whole three- or four-byte piece before another write | U317, U318 and U320 survive `--all-features` | the oracle, at exact fit and one byte less, for every width | U3; B30, B31, B33 |
+| 6 P3 | "Only U3 kills them" was false: B18 also fails U1 and four integration tests | replayed: B18 fails six tests besides U3 | the rows say U3 kills them and the example does not, without exclusivity | — |
+| 7 P3 | "Two bytes less" for one; "5 of the 8" then six listed; "one file differed per site" and "seven files' worth" for seven sites in four files; "rule 13" for the ninth bullet | read, at the cited lines | corrected; the rule is cited by name | — |
+| 8 P3 | Gate 14 inherited `RUST_TEST_NOCAPTURE` and failed the faithful tree | replayed: exit 1, 0 of 0 | the gate unsets it | gate 14 |
+| 9 | (the author's, from round 7's parser fixtures) gate 14 accepted a failure line without the `test ` prefix, the word `panicked` split across lines, a second ignored line, and a quote at any line number | the reviewer's 21 transcripts through both gates: the old accepted 5 besides the faithful one, the new rejects 4 | any line ending `... FAILED` counts; `panicked` anywhere counts; exactly one line ends `... ignored`; the quoted line must carry the location's line number. The fifth, a transcript indistinguishable from the faithful one, is still accepted — disclosed | gate 14 |
+| 10 | (the author's) the gates see a working tree; what ships is a commit, and only an index can hold a staged symlink | read | *The committed tree, once more*: gates 2 to 18 run on an export of the commit before the PR | procedure |
 
 ## Appendix — mutation inventory
 
@@ -3105,7 +3229,7 @@ can produce, under which the recorded events *differ*; or, for
 exhaustiveness, a variant the enum does not yet have — and the first two are
 listed under *Tests* as untested. Survival is never evidence of equivalence.
 
-Thirteen rules the harness holds itself to, each learned the hard way while
+Fifteen rules the harness holds itself to, each learned the hard way while
 writing it:
 
 - A mutant is never scored unless the log shows a test target actually ran.
@@ -3137,7 +3261,7 @@ writing it:
   not where it came from. Source is compared exactly, all of it, or not at
   all (round 6).
 - An apply script is part of the instrument. The author's swallowed the
-  blank line after each block it replaced — seven files' worth — so every
+  blank line after each block it replaced — seven sites in four files — so every
   tree it gated differed from the contract's, and it claimed they matched.
   Compare an applied tree against an independent application before
   trusting a digest taken from it (round 6).
@@ -3145,6 +3269,14 @@ writing it:
   still carry old mtimes, and cargo will reuse what it built from the mutated
   tree — a false red, or a false green. Byte-identity proves the tree; only a
   rebuild proves the verdict (revision 7).
+- A gate's view of the tree comes from the tree. Not from git's index,
+  configuration or excludes: a staged symlink is a file to `git diff`, a
+  `core.ignoreCase` hides a second spelling of a test target, an exclude line
+  hides a file cargo runs (round 7). Read the disk; compare bytes; ask a
+  symlink whether it is one.
+- Name the base by its object ID. `7f9a0fc` is a name: `git replace`, a local
+  tag or another repository's refs can give it any commit, and a gate that
+  builds its baseline from the name builds it from whichever it got (round 7).
 - Run a gate the way it is written. The author's runner stripped `bash -c '
   and the closing quote and handed bash only the inner text — one quoting
   layer too few — and reported a green gate red (revision 6). A backtick is
@@ -3167,7 +3299,7 @@ writing it:
 
 
 
-The bound inventory runs B1–B12 and B14–B27: there is no B13. It duplicated P7
+The bound inventory runs B1–B12 and B14–B33: there is no B13. It duplicated P7
 and was removed rather than renumbered.
 
 | ID | Change | Expected | Killed by |
@@ -3235,8 +3367,14 @@ and was removed rather than renumbered.
 | S11 | a poisoned write truncates the history to its first event | killed | U2 (three events are recorded before the poison) |
 | S12 | a poisoned write drops one event from the middle of the history | killed | U2 (three events are recorded before the poison) |
 | B16 | a cut piece leaves its leftover budget to later pieces | killed | U3; also the `head_of_rendered` doc example |
-| B18 | nothing after the first piece is kept, whether it would fit or not | killed | U3 alone (every piece is kept when everything fits); the `head_of_rendered` example passes it (round 6, in isolation) |
-| B19 | a piece is kept whole or not at all | killed | U3 alone (a two-byte character that fits is kept, across pieces and within one); the `head_of_rendered` example passes it (round 6, in isolation) |
+| B18 | nothing after the first piece is kept, whether it would fit or not | killed | U3 (every piece is kept when everything fits); also U1 and four integration tests (round 7). The `head_of_rendered` example passes it (round 6, in isolation) |
+| B19 | a piece is kept whole or not at all | killed | U3 (a two-byte character that fits is kept, across pieces and within one). The `head_of_rendered` example passes it (round 6, in isolation) |
+| B28 | a cut ends the head only when fewer than three bytes are left over | killed | U3 (a four-byte character cut three bytes in, then a piece that would fit) |
+| B29 | a cut ends the head only when nothing was kept, or at most one byte is left over | killed | U3 (a three-byte character cut two bytes in, after a kept byte of the same piece) |
+| B30 | the budget is reduced by at most two bytes per character | killed | U3 (a three- and a four-byte piece that fits, then one that must not) |
+| B31 | the budget is reduced by at most three bytes per character | killed | U3 (a four-byte piece that fits, then one that must not) |
+| B32 | a cut ends the head only when fewer than two bytes are left over | killed | U3 (a character cut two bytes in, then a piece that would fit) |
+| B33 | a character wider than two bytes is charged one byte more than it holds | killed | U3 (a three- and a four-byte piece that fits, all three pieces fitting) |
 | B20 | the budget is reduced by characters, not bytes | killed | U3 (a whole two-byte piece, then a piece that must not fit) |
 | B21 | the budget is reduced by UTF-16 units | killed | U3 |
 | B22 | a non-ASCII piece is charged one byte more than it holds | killed | U3 (253 + 2 + 1 all fit) |
@@ -3269,5 +3407,37 @@ second application reproduces the first byte for byte. One more thing went
 wrong and is worth recording: the first bite run restored the tree with
 timestamps preserved, and three gates then reported a mutant's failure on a
 tree that was byte-identical to the contract's — cargo had reused what it
-built from the mutant (rule 13). The gates were cleaned and every verdict
+built from the mutant (the rule *Restored is not rebuilt*). The gates were cleaned and every verdict
 above was taken again from a rebuilt artifact.
+
+Author-side result on revision 8: **18/18 gates green** in both colour modes
+on the applied tree, from a clean build. **Gate 18.** All eight round-7
+attacks, replayed in a clone with its own index — a staged symlink (index
+mode `120000`), a symlink at `src/audit.rs`, an executable bit on a listed
+file, an executable bit behind `core.fileMode=false`, a case-aliased test
+under `core.ignoreCase`, a file in `.git/info/exclude`, `git replace`, and a
+shadowing tag — are red; the faithful tree and the restoration control are
+green. Eleven attacks aimed at the new design: an added executable bit, a
+directory replaced by a symlink, a tracked path replaced by a directory, a
+FIFO, an unreadable directory, no repository at all, an empty repository as
+`GIT_DIR`, the gate run from a subdirectory, and a hard link at a second
+path are red; an empty directory and a file under `book/book/` are green,
+as disclosed. **The base.** Under both `git replace` and a shadowing tag the
+plain short name — and even the plain full ID — archives the forged commit;
+the gates' form, `--no-replace-objects` with the full ID, archives the real
+one. **Gate 14.** Green with `RUST_TEST_NOCAPTURE=1` inherited. Of the
+reviewer's 21 synthetic transcripts the old gate accepted five besides the
+faithful one; the new gate rejects four, and the fifth — a transcript
+indistinguishable from the faithful one — is accepted and disclosed. **The
+earlier bites** (B16 with the folded example, probe 713, probes 601–702, the
+touched, untracked and blank-lined trees, both index flags, a deleted file)
+behave exactly as on revision 7. **80 mutants: 72 killed, 2 killed at build,
+6 pinned survivors, 0 mismatches.** The reviewer's 21 `BoundedText` mutants
+(U30–U320), replayed from their script: 19 killed by U3, U30 the unmutated
+control, U312 the equivalent one; and the reviewer's own reference-oracle
+test passes on all 17 of their inputs. The tree was byte-identical after
+every bite. Writing gate 18, the author got it wrong three times — a tab
+written with a quoted escape inside a gate that is itself single-quoted, one
+field short in reading `ls-tree`, and the seven files the contract rewrites
+counted as corruption — and each time the gate went red on the faithful
+tree, never green on a wrong one.
